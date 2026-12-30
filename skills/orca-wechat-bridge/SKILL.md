@@ -20,7 +20,7 @@ node bin/orca-wechat-bridge.mjs --progress '<ref>' --event step-1 --text='1/5 ch
 
 Return the final answer normally in the original chat. The bridge sends it once. Never send it through the CLI or repeat an attachment already submitted. For a requested final attachment, put `[WECHAT_FILE:absolute path]` on its own line where the file should appear. The bridge sends the preceding text first, then the file, then any following text.
 
-Use blank lines between natural paragraphs. The bridge keeps short replies together and groups longer text into two or three messages when possible. Use a standalone `[WECHAT_SPLIT]` line only for an intentional break, up to four text groups. Both markers are literal inside fenced code. Keep commands on their own lines or in code. The bridge closes progress before sending the final reply. Avoid repeating an acknowledgment already sent in progress.
+Choose the message boundaries yourself. Ordinary paragraphs stay together through the 1,800-code-point transport limit. For an intentional break in a short or long reply, put `[WECHAT_SPLIT]` on its own line outside fenced code. Use at most four text groups. The first goes out immediately. Later groups have an interruptible 0–2 second pause. Both markers are literal inside fenced code. Keep commands on their own lines or in code. The bridge closes progress before sending the final reply. Avoid repeating an acknowledgment already sent in progress.
 
 ## Standalone delivery
 

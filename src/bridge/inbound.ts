@@ -13,7 +13,6 @@ export interface Input {
 }
 export type Member = Input & {
   boundary?: boolean
-  warning?: string
   bytes: number
   resolve: () => void
   reject: (error: unknown) => void

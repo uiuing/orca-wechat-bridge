@@ -9,6 +9,8 @@ import { route, Queue } from './routing.ts'
 import type { Progress } from './progress.ts'
 import { describe, type State } from './config.ts'
 
+const commandPattern = /^\/(bots|use|new|continue|status|help|agent|model|effort|fast|compact)(?:\s+(.+))?$/i
+
 export interface Host {
   state: State
   dir: string
@@ -295,19 +297,26 @@ export class Bridge {
     claim: (jobs?: Job[]) => Promise<void> = async () => {},
     pin?: (id: string) => void,
     job?: Job,
-    receive?: AbortSignal
+    receive?: AbortSignal,
+    commandPending?: (pending: boolean) => void
   ) {
     const at = Date.now()
     const data = incoming(m, this.state.quotes),
       hasMedia = m.item_list.some(
-        (p) => p.file_item || p.image_item || p.video_item || (!data.text && p.voice_item)
+        (p) => p.file_item || p.image_item || p.video_item || p.voice_item
       )
-    const send = (text: string) => link.text(text, s, (id, t) => this.remember(id, t), m.context_token)
+    // Only a recognized command can authorize an error receipt. A failed
+    // receipt must not cause another send on the same context.
+    const send = (text: string) => {
+      commandPending?.(false)
+      return link.text(text, s, (id, t) => this.remember(id, t), m.context_token)
+    }
     if (m.message_id && data.text) this.remember(m.message_id, data.text)
     const help =
       this.say('/bots · /use 机器人名称 · @机器人名称 消息', '/bots · /use <name> · @<name> <text>') +
       '\n/status · /new · /continue · /compact\n/agent · /model · /effort · /fast'
     const raw = data.text.trim().toLowerCase()
+    if (!hasMedia && commandPattern.test(raw)) commandPending?.(true)
     const respond = async (text: string) => {
       await claim()
       await send(text)
@@ -320,8 +329,7 @@ export class Bridge {
         void this.roster.pending.then(cut, cut)
       } else this.cut()
     }
-    if (!raw && !hasMedia && !data.quotes.length)
-      return respond(this.say('没有收到文字或语音转写。', 'No text or voice transcript received.'))
+    if (!raw && !hasMedia && !data.quotes.length) throw Error('no-transcript')
     if (!hasMedia && raw === '/help') return respond(help)
     if (!hasMedia && raw === '/use')
       return respond(describe(Error('use-name'))[this.host.locale === 'zh' ? 0 : 1])
@@ -330,7 +338,7 @@ export class Bridge {
     if (!hasMedia && raw === '/bots') return respond(this.list(bots))
     let routed
     try {
-      routed = route(data.text, bots, this.cfg.botAliases, this.cfg.defaultBot)
+      routed = route(data.text, bots, this.cfg.botAliases, this.cfg.defaultBot, !hasMedia)
       pin?.(routed.bot.id)
     } catch (error) {
       this.cut()
@@ -341,7 +349,8 @@ export class Bridge {
     if (command || (!text.trim() && !data.quotes.length && !hasMedia)) this.cut()
     let bot = target
     if (!text.trim() && !data.quotes.length && !hasMedia) throw Error('empty-message')
-    const cmd = !hasMedia ? text.trim().match(/^\/(\w+)(?:\s+(.+))?$/) : null
+    const cmd = !hasMedia ? text.trim().match(commandPattern) : null
+    if (cmd && !raw.startsWith('/')) commandPending?.(true)
     const verb = cmd?.[1].toLowerCase(),
       arg = cmd?.[2]?.trim()
     const field =

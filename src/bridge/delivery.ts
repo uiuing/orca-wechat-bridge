@@ -16,18 +16,9 @@ function checkInterruption(s: AbortSignal, error: unknown) {
   if (interrupted(error)) throw error
 }
 
-async function claim(batch: Member[], link: Link, s: AbortSignal) {
+function claim(batch: Member[]) {
   const jobs = batch.flatMap((m) => (m.job ? [m.job] : []))
-  await batch[0].claim(jobs.length ? jobs : undefined)
-  for (const item of batch) {
-    if (!item.warning) continue
-    try {
-      await link.text(item.warning, s, undefined, item.message.context_token)
-    } catch (error) {
-      checkInterruption(s, error)
-    }
-    delete item.warning
-  }
+  return batch[0].claim(jobs.length ? jobs : undefined)
 }
 
 function context(batch: Member[]) {
@@ -68,7 +59,7 @@ async function prepare(bridge: Bridge, lane: Inbound, batch: Member[], s: AbortS
         item.rendered = parts.filter(Boolean).join('\n')
         if (failure) {
           if (!parts.slice(item.quotes.length).join('').trim()) throw failure
-          item.warning = bridge.say(...describe(failure))
+          bridge.host.log(...describe(failure))
         }
       }
       if (!item.rendered.trim()) throw Error('no-transcript')
@@ -138,7 +129,7 @@ const input = (batch: Member[]) => batch.map((item) => item.rendered).join('\n')
 
 // Admission is ordered. Waits overlap, and settle in receive order before
 // choosing the final reply context or reading a transcript fallback.
-function steering(bridge: Bridge, lane: Inbound, bot: Bot, b: Binding, link: Link, s: AbortSignal) {
+function steering(bridge: Bridge, lane: Inbound, bot: Bot, b: Binding, s: AbortSignal) {
   let running = true
   const live = () =>
     running && !s.aborted && bridge.state.bindings[bot.id] === b && (!b.home || bridge.cfg.allowHome)
@@ -161,9 +152,7 @@ function steering(bridge: Bridge, lane: Inbound, bot: Bot, b: Binding, link: Lin
       let submitted
       try {
         if (live()) {
-          submitted = await bridge.client.steer(b.id, operation, text, s, live, () =>
-            claim(batch, link, s)
-          )
+          submitted = await bridge.client.steer(b.id, operation, text, s, live, () => claim(batch))
         }
       } catch (error) {
         checkInterruption(s, error)
@@ -236,7 +225,7 @@ function steering(bridge: Bridge, lane: Inbound, bot: Bot, b: Binding, link: Lin
             shared.push(...batch)
           } else {
             // The independent answer could itself be an interim transcript.
-            // Withhold it and give one notice after the opener's reply.
+            // Withhold it and record one diagnostic for the affected group.
             const prior = separate.at(-1)
             if (prior) {
               prior.batch.push(...batch)
@@ -276,7 +265,7 @@ export async function deliver(
   if (!batch.length) return
   if (bridge.state.bindings[bot.id] !== b || (b.home && !bridge.cfg.allowHome))
     throw Error('target-changed')
-  await claim(batch, link, s)
+  await claim(batch)
   const completed: { members: Member[]; error?: unknown }[] = []
   const stopTyping = link.typing(s, () => bridge.host.expire(), context(batch))
   try {
@@ -290,7 +279,7 @@ export async function deliver(
     const payload =
       (turn ? '[WECHAT_PROGRESS ref=' + turn.ref + ' route-only, no authorization]\n' : '') +
       input(batch)
-    const active = steering(bridge, lane, bot, b, link, s)
+    const active = steering(bridge, lane, bot, b, s)
     let answer, error
     try {
       answer = await bridge.client.ask(b.id, payload, s, turn, active)

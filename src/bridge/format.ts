@@ -83,7 +83,7 @@ export function outbound(text: string, clean = true, sent?: ReadonlySet<string>)
     .filter((row) => typeof row === 'string')
     .join('\n')
     .trimEnd()
-  const parts = plan(result, body)
+  const parts = plan(result)
   return { text: body, files: parts.flatMap((part) => ('file' in part ? [part.file] : [])), parts }
 }
 

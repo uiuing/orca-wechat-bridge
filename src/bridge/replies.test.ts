@@ -14,30 +14,27 @@ function texts(text: string, clean = true) {
   })
 }
 
-test('the 320-point threshold uses formatted text and ignores files and Markdown syntax', () => {
-  const first = '🐋'.repeat(159)
-  const body = first + '\n\n' + '字'.repeat(159)
-  const raw = '## ' + body + '\n[WECHAT_FILE:/sample.txt]'
-  assert.equal(lengthOf(body), 320)
-  assert.deepEqual(outbound(raw).parts, [{ text: body }, { file: '/sample.txt' }])
-  assert.deepEqual(texts(body + '!'), [first, '字'.repeat(159) + '!'])
-  assert.deepEqual(texts('short\n\nsecond\n\nthird'), ['short\n\nsecond\n\nthird'])
+test('ordinary paragraphs stay together through the wire limit, including formatted Unicode', () => {
+  for (const size of [320, 321, 750, 751, 1800]) {
+    const body = '🐋'.repeat(159) + '\n\n' + '字'.repeat(size - 161)
+    assert.equal(lengthOf(body), size)
+    assert.deepEqual(texts(body, false), [body])
+    assert.deepEqual(outbound('## ' + body + '\n[WECHAT_FILE:/sample.txt]').parts, [
+      { text: body }, { file: '/sample.txt' }
+    ])
+  }
+  const many = Array.from({ length: 9 }, (_, i) => String(i).repeat(100)).join('\n\n')
+  assert.deepEqual(texts(many), [many])
 })
 
-test('paragraph groups balance two or three messages and absorb a tiny tail', () => {
-  const p = 'x'.repeat(180)
-  assert.deepEqual(texts([p, p, p, p].join('\n\n')), [p + '\n\n' + p, p + '\n\n' + p])
-  assert.deepEqual(texts([p, p, 'end'].join('\n\n')), [p, p + '\n\nend'])
-  assert.deepEqual(texts('x'.repeat(310) + '\n\nsmall tail!'), ['x'.repeat(310) + '\n\nsmall tail!'])
-  assert.deepEqual(texts('x'.repeat(1000)), ['x'.repeat(1000)])
-  const paragraphs = Array.from({ length: 9 }, (_, i) => String(i).repeat(100))
-  const body = paragraphs.join('\n\n')
-  const parts = texts(body)
-  assert.deepEqual(parts.map(lengthOf), [304, 304, 304])
-  assert.equal(parts.join('\n\n'), body)
-  assert.equal(texts(body, false).length, 3)
-  assert.equal(texts(['a'.repeat(249), 'b'.repeat(249), 'c'.repeat(248)].join('\n\n')).length, 2)
-  assert.equal(texts(['a'.repeat(249), 'b'.repeat(249), 'c'.repeat(249)].join('\n\n')).length, 3)
+test('the bot controls short and long breaks without changing ordinary paragraph spacing', () => {
+  for (const pair of [
+    ['刚刚去看了眼进度', '你猜怎么着，终于过了哈哈哈'],
+    ['甲'.repeat(450) + '\n\n' + '乙'.repeat(450), '丙'.repeat(600)]
+  ]) {
+    assert.deepEqual(texts(pair.join(cut)), pair)
+    assert.deepEqual(texts(pair.join('\n\n')), [pair.join('\n\n')])
+  }
 })
 
 test('fence length, language and blank lines protect both literal markers and code', () => {
@@ -57,7 +54,8 @@ test('fence length, language and blank lines protect both literal markers and co
     assert.deepEqual(texts(code), [code])
     const head = 'q'.repeat(200),
       tail = 'z'.repeat(200)
-    assert.deepEqual(texts([head, code, tail].join('\n\n')), [head, code, tail])
+    const whole = [head, code, tail].join('\n\n')
+    assert.deepEqual(texts(whole), [whole])
     assert.deepEqual(texts(code + cut + 'last'), [code, 'last'])
   }
 })
@@ -101,7 +99,7 @@ test('interleaved files keep their exact position and are deduplicated across se
   const auto = [p, p, p].join('\n\n') + '\n' + a + '\n' + p + '\n' + b
   assert.deepEqual(
     outbound(auto).parts.map((part) => ('text' in part ? 'text' : part)),
-    ['text', 'text', { file: '/one' }, 'text', { file: '/two' }]
+    ['text', { file: '/one' }, 'text', { file: '/two' }]
   )
 })
 
@@ -140,7 +138,7 @@ test('an indivisible oversized final token is delivered intact as document bytes
   }
 })
 
-test('prefer a feasible three-way split over a more even four-message delivery', () => {
+test('the transport still honors paragraph boundaries above the wire limit', () => {
   const sizes = [646, 784, 1713, 290]
   const paragraphs = sizes.map((n, i) => String(i).repeat(n))
   const parts = texts(paragraphs.join('\n\n'))

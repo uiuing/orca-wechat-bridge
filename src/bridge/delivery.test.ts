@@ -32,6 +32,10 @@ const message = (text: string): Incoming => ({
   context_token: 'context ' + text,
   item_list: [{ type: 1, text_item: { text } }]
 })
+function diagnostics(r: Runtime, reason: string) {
+  const [zh, en] = describe(Error(reason))
+  return r.state.logs.filter((row) => row.zh === zh && row.en === en).length
+}
 function gate() {
   let release!: () => void
   const promise = new Promise<void>((resolve) => {
@@ -482,7 +486,8 @@ test('restart cannot redirect a queued message to a newly selected bot', () =>
       await loop
     }
     assert.equal(calls, 0)
-    assert.match(sent[0], /Target changed/)
+    assert.deepEqual(sent, [])
+    assert.equal(diagnostics(r, 'target-changed'), 1)
   }))
 
 const image = (id: string): Incoming => ({
@@ -916,7 +921,7 @@ test('a fallback context cannot enable progress for a merged batch', () =>
     assert.deepEqual(sent, ['context one → answer'])
   }))
 
-test('a failed attachment produces a notice without discarding the other members', () =>
+test('a failed attachment logs once without discarding the other members', () =>
   fixture(async (r, link, sent) => {
     const bad = image('bad')
     bad.item_list[0].image_item!.media = {}
@@ -924,8 +929,8 @@ test('a failed attachment produces a notice without discarding the other members
     const push = await feed(r, link)
     await push(message('before'), bad, message('after'))
     await until(() => !r.state.pending.length)
-    assert.equal(sent.length, 2)
-    assert.ok(sent.includes('context after → before\nafter'))
+    assert.deepEqual(sent, ['context after → before\nafter'])
+    assert.equal(diagnostics(r, '缺少附件链接'), 1)
     assert.equal(r.state.seen.length, 3)
   }))
 
@@ -980,7 +985,7 @@ for (const failure of ['stop', 'expired'] as const)
     })
   )
 
-test('a failed target check notifies the last member once and leaves the next group intact', () =>
+test('a failed target check logs once and leaves the next group intact', () =>
   fixture(async (r, link, sent) => {
     const first = gate()
     let checks = 0
@@ -1002,10 +1007,11 @@ test('a failed target check notifies the last member once and leaves the next gr
       first.release()
     }
     await until(() => !r.state.pending.length)
-    assert.deepEqual(sent, ['context three → ' + describe(Error('no-chat'))[1], 'context next → next'])
+    assert.deepEqual(sent, ['context next → next'])
+    assert.equal(diagnostics(r, 'no-chat'), 1)
   }))
 
-test('queued refresh failure has one notice per group and rechecks the next group', () =>
+test('queued refresh failure logs once per group and rechecks the next group', () =>
   fixture(async (r, link, sent) => {
     const blocked = gate()
     const edit = r.bridge.queue.run('Alpha', () => blocked.promise)
@@ -1023,8 +1029,9 @@ test('queued refresh failure has one notice per group and rechecks the next grou
     await until(() => !r.state.pending.length)
     assert.deepEqual(
       sent.filter((t) => !t.startsWith('context /help')),
-      ['context two → ' + describe(Error('target-changed'))[1], 'context later → later']
+      ['context later → later']
     )
+    assert.equal(diagnostics(r, 'target-changed'), 1)
   }))
 
 test('independent then shared waits never move a reply context or interim answer onto the opener', () =>
@@ -1066,10 +1073,8 @@ test('independent then shared waits never move a reply context or interim answer
       verdict.release()
       await until(() => !r.state.pending.length)
       assert.deepEqual(joined, [])
-      assert.deepEqual(sent, [
-        'context main → main',
-        'context two → ' + describe(Error('shared-turn'))[1]
-      ])
+      assert.deepEqual(sent, ['context main → main'])
+      assert.equal(diagnostics(r, 'shared-turn'), 1)
     } finally {
       finish.release()
       verdict.release()
@@ -1265,10 +1270,11 @@ test('blank contexts preserve the last useful context even on error and never en
     assert.equal(link.credentials.context, 'fallback')
     assert.equal(r.state.pending[0].originalContext, false)
     await until(() => !r.state.pending.length)
-    assert.deepEqual(sent, ['fallback → ' + describe(Error('no-chat'))[1]])
+    assert.deepEqual(sent, [])
+    assert.equal(diagnostics(r, 'no-chat'), 1)
   }))
 
-test('partial media failures keep text and good paths in order and explain errors', () =>
+test('partial media failures keep good inputs in order and log errors only in Orca', () =>
   fixture(async (r, link, sent) => {
     for (const key of [
       '缺少附件链接',
@@ -1299,10 +1305,8 @@ test('partial media failures keep text and good paths in order and explain error
         return { text: 'answer', page: undefined }
       }
       await r.bridge.handle(link, item, signal)
-      assert.deepEqual(sent, [
-        'context keep → ' + describe(Error('缺少附件链接'))[1],
-        'context keep → answer'
-      ])
+      assert.deepEqual(sent, ['context keep → answer'])
+      assert.equal(diagnostics(r, '缺少附件链接'), 1)
     } finally {
       globalThis.fetch = prior
     }
@@ -1531,20 +1535,21 @@ test('Home chat delivers the last reply across mail and withholds unsafe shared 
     if (process.platform !== 'win32') assert.match(payloads[0], /^\[WECHAT_PROGRESS ref=.*\]\nshared$/)
     assert.deepEqual(
       sent.filter((line) => !line.startsWith('context /help')),
-      cases.map(
-        ({ name, ok }) =>
-          'context ' + name + ' → ' + (ok ? '最终答复' : '本轮合并了其他输入，请在 Orca 查看。')
-      )
+      cases.filter(({ ok }) => ok).map(({ name }) => 'context ' + name + ' → 最终答复')
     )
+    assert.equal(diagnostics(r, 'shared-turn'), 4)
+    assert.ok(r.snapshot().logs.some((row) => row.text === '本轮合并了其他输入，请在 Orca 查看。'))
   }))
 
 test('pacing is bounded and skips urgent messages and acknowledgments', () => {
   const casual = pauseMs('天气如何', '有太阳', '出门走走吧')
-  assert.ok(casual >= 450 && casual <= 1500)
-  assert.equal(pauseMs('今天呢', '晴'.repeat(500), '可以出门'), 1500)
+  assert.ok(casual >= 500 && casual <= 2000)
+  assert.equal(pauseMs('今天呢', '晴'.repeat(500), '可以出门'), pauseMs('今天呢', '晴', '可以出门'))
+  assert.equal(pauseMs('今天呢', '晴', '晴'.repeat(500)), 2000)
+  assert.equal(pauseMs('检查部署', '第一条', '甲'.repeat(500)), 350)
   for (const request of ['检查部署', 'build report']) {
     const work = pauseMs(request, '第一条', '第二条')
-    assert.ok(work > 0 && work <= 300)
+    assert.ok(work >= 100 && work <= 350)
   }
   assert.equal(pauseMs('紧急', '第一条', '第二条'), 0)
   assert.equal(pauseMs('asap', 'one', 'two'), 0)
@@ -1589,7 +1594,8 @@ test('single messages, acknowledgments, urgent replies and wire chunks bypass pa
       assert.equal(spy.mock.callCount(), 2)
       const longReply = '甲'.repeat(160) + '\n\n' + '乙'.repeat(160)
       await r.bridge.handle(link, message(longReply), signal)
-      assert.equal(spy.mock.callCount(), 3)
+      assert.equal(spy.mock.callCount(), 2)
+      assert.equal(sent.at(-1), 'context ' + longReply + ' → ' + longReply)
     } finally {
       spy.mock.restore()
     }
@@ -1644,3 +1650,90 @@ for (const action of ['arrival', 'drain', 'stop', 'expired'] as const)
       }
     })
   )
+
+test('ordinary failures finish typing, log both languages and never send a bridge message', () =>
+  fixture(async (r, link, sent) => {
+    let typing = 0
+    const failures = ['wait-timeout', 'timeout', 'reply-unverified', 'turn-failed', 'send-refused', '/unknown']
+    link.typing = () => {
+      typing++
+      return async () => {
+        typing--
+      }
+    }
+    r.bridge.client.ask = async (_, text) => {
+      throw Error(text)
+    }
+    const inputs = failures.map(message)
+    inputs.push(
+      { ...message('empty'), item_list: [{ type: 3, voice_item: {} }] },
+      { ...message('broken'), item_list: [{ type: 2, image_item: { media: {} } }] },
+      message('@Missing hello'),
+      message('@Alpha ')
+    )
+    const push = await feed(r, link)
+    for (const item of inputs) {
+      await push(item)
+      r.bridge.flush()
+      await until(() => !r.state.pending.length)
+      assert.equal(typing, 0)
+    }
+    assert.deepEqual(sent, [])
+    assert.equal(r.state.seen.length, inputs.length)
+    enqueue(r.state, inputs)
+    assert.equal(r.state.pending.length, 0)
+    for (const reason of [...failures, 'no-transcript', '缺少附件链接', 'no-bot', 'empty-message'])
+      assert.equal(diagnostics(r, reason), 1, reason)
+  }))
+
+test('only explicit commands receive diagnostics, including addressed parameter errors', () =>
+  fixture(async (r, link, sent) => {
+    delete r.state.bindings.Alpha
+    const push = await feed(r, link)
+    await push(...['/use', '/use Missing', '@Alpha /continue', '/compact', '/help'].map(message))
+    await until(() => !r.state.pending.length)
+    for (const [command, reason] of [
+      ['/use', 'use-name'],
+      ['/use Missing', 'no-bot'],
+      ['@Alpha /continue', 'no-chat'],
+      ['/compact', 'no-chat']
+    ])
+      assert.ok(sent.includes('context ' + command + ' → ' + describe(Error(reason))[1]))
+    assert.equal(sent.length, 5)
+    assert.ok(sent.some((line) => line.startsWith('context /help → /bots')))
+  }))
+
+test('failed bot sends and failed command receipts never trigger a second send', () =>
+  fixture(async (r, link, sent) => {
+    link.text = async (text) => {
+      sent.push(text)
+      throw Error('iLink HTTP 503')
+    }
+    r.bridge.client.ask = async () => ({ text: 'real answer', page: undefined })
+    const push = await feed(r, link)
+    await push(message('question'), message('/help'))
+    await until(() => !r.state.pending.length)
+    assert.equal(sent.length, 2)
+    assert.ok(sent.includes('real answer'))
+    assert.ok(sent.some((line) => line.startsWith('/bots')))
+    assert.equal(diagnostics(r, 'iLink HTTP 503'), 2)
+    assert.equal(r.state.seen.length, 2)
+  }))
+
+test('a transcript resembling a slash command cannot switch bots or authorize a receipt', () =>
+  fixture(async (r, link, sent) => {
+    const heard: string[] = []
+    r.bridge.client.ask = async (_, text) => {
+      heard.push(text)
+      throw Error('turn-failed')
+    }
+    const push = await feed(r, link)
+    for (const text of ['/use Beta', '/help', '@Alpha /status']) {
+      await push({ ...message(text), item_list: [{ type: 3, voice_item: { text } }] })
+      await until(() => !r.state.pending.length)
+    }
+    assert.deepEqual(heard, ['/use Beta', '/help', '/status'])
+    assert.equal(r.state.config.defaultBot, 'Alpha')
+    assert.deepEqual(sent, [])
+    assert.equal(diagnostics(r, 'turn-failed'), 3)
+  }))

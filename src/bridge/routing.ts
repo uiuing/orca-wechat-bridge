@@ -1,9 +1,15 @@
 import type { Bot } from '../orca/client.ts'
 const lower = (s: string) => s.toLowerCase()
-export function route(raw: string, bots: Bot[], aliases: Record<string, string>, defaultId: string) {
+export function route(
+  raw: string,
+  bots: Bot[],
+  aliases: Record<string, string>,
+  defaultId: string,
+  allowUse = true
+) {
   const text = raw.trimStart()
-  if (/^\/use\s*$/i.test(text)) throw Error('use-name')
-  const use = /^\/use\s+/i.exec(text)
+  if (allowUse && /^\/use\s*$/i.test(text)) throw Error('use-name')
+  const use = allowUse && /^\/use\s+/i.exec(text)
   const addressed = text.startsWith('@') || Boolean(use)
   const body = use ? text.slice(use[0].length).trim() : text.slice(1)
   const entries = [

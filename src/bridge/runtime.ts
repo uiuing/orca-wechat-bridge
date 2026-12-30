@@ -292,6 +292,7 @@ export class Runtime {
     if (job.started) {
       this.log('中断的消息未重发，请在 Orca 核对。', 'Interrupted message withheld. Check Orca.')
     } else {
+      let commandPending = false
       try {
         await this.bridge.handle(
           link,
@@ -305,7 +306,10 @@ export class Runtime {
             job.botId = botId
           },
           job,
-          receive
+          receive,
+          (pending) => {
+            commandPending = pending
+          }
         )
       } catch (e) {
         if (e instanceof Expired) {
@@ -319,11 +323,14 @@ export class Runtime {
         await claim()
         const pair = describe(e)
         this.log(...pair)
-        await link
-          .text(pair[this.locale === 'zh' ? 0 : 1], signal, undefined, job.message.context_token)
-          .catch((error) => {
+        if (commandPending) {
+          try {
+            await link.text(pair[this.locale === 'zh' ? 0 : 1], signal, undefined, job.message.context_token)
+          } catch (error) {
             if (error instanceof Expired) this.expire()
-          })
+            else if (!signal.aborted) this.log(...describe(error))
+          }
+        }
       }
     }
     this.state.seen = [...this.state.seen.slice(-1023), job.id]

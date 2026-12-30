@@ -160,7 +160,11 @@ const messages: Record<string, [string, string]> = {
   微信附件上传失败: ['附件上传失败。', 'Could not upload the attachment.']
 }
 export function describe(error: unknown): [string, string] {
+  if (error instanceof Error && error.name === 'AbortError')
+    return ['消息传输已中止，请在 Orca 核对。', 'Delivery aborted. Check Orca.']
   const reason = error instanceof Error ? error.message : ''
+  if (reason === 'timeout' || (error instanceof Error && error.name === 'TimeoutError'))
+    return ['请求超时，请在 Orca 核对。', 'Request timed out. Check Orca.']
   if (Object.hasOwn(messages, reason)) return messages[reason]
   if (/^(?:Orca(?: CLI)? · [\w_]+|iLink HTTP \d+)$/.test(reason)) return [reason, reason]
   return ['操作失败，请检查连接和设置。', 'Operation failed. Check the connection and settings.']
