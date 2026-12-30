@@ -4,7 +4,7 @@ import { readdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { Orca, choices, type Bot } from './client.ts'
 import { context, extract, type Page } from './turn.ts'
-import { createIntent } from './transport.ts'
+import { createIntent, type optionIntent } from './transport.ts'
 const s = new AbortController().signal
 const bot: Bot = { id: 'demo', name: 'Demo Bot', agent: 'codex', folderWorkspaceId: 'folder' }
 const entry = (role: string, text: string) => ({ role, text, kind: 'message' })
@@ -379,4 +379,109 @@ test('fallback model effort and zero fence; cleared default tier is verified as 
   client.history = async () => ({ working: false, fence: 0, items: [] })
   await client.set(bot, 'fast', 'off', s, 'chat')
   assert.ok(cleared)
+})
+test('a cold Codex chat resolves its own listing before reading or writing Fast', async () => {
+  let listed = false
+  let tier: string | undefined
+  const reads: unknown[] = []
+  const client = new Orca(
+    async (args) => {
+      assert.deepEqual(args, ['agent', 'read', 'orca_session_id:chat', '--limit', '1'])
+      return { kind: 'chat', orcaSessionId: 'chat', agent: 'codex' }
+    },
+    async (method, data) => {
+      if (method === 'agentSession.options')
+        return listed
+          ? {
+              current: { model: 'scoped', serviceTier: tier, fastMode: false },
+              models: [{ id: 'scoped', serviceTiers: [{ value: 'priority', label: 'Fast' }] }]
+            }
+          : { current: {}, modelsKnown: false, models: [], sessionNeverStarted: true }
+      if (method === 'agentSession.modelCatalog') {
+        reads.push(data)
+        listed = !!(data as { waitForListing?: boolean }).waitForListing
+        return { listingInProgress: !listed }
+      }
+      if (method === 'agentSession.history')
+        return { ok: true, page: { working: false, fence: 0, items: [] } }
+      assert.equal(method, 'agentSession.setOption')
+      const p = data as ReturnType<typeof optionIntent>
+      assert.equal(p.envelope.expectedRuntimeFence, 0)
+      assert.equal(p.envelope.sessionId, 'chat')
+      assert.equal(p.key, 'serviceTier')
+      tier = p.value
+      return { ok: true }
+    }
+  )
+  await client.set(bot, 'fast', 'on', s, 'chat')
+  const params = { agent: 'codex', sessionId: 'chat' }
+  assert.deepEqual(reads, [params, { ...params, waitForListing: true }])
+  assert.equal(tier, 'priority')
+  await client.set(bot, 'fast', 'off', s, 'chat')
+  assert.equal(tier, 'default')
+})
+test('session support wins over launch defaults and unknown settings never authorize writes', async () => {
+  const model = { id: 'm', serviceTiers: [{ value: 'fast', label: 'Express' }] }
+  const catalog = { agents: ['codex'], models: [model] }
+  const current = { model: 'm', models: [model], fastMode: true }
+  assert.equal(choices(bot, catalog, current).current.fast, 'on')
+  assert.equal(choices(bot, catalog, { ...current, serviceTier: 'default' }).current.fast, 'off')
+  assert.equal(choices(bot, catalog, { ...current, models: [] }).fastIssue, 'fast-unknown')
+  assert.equal(choices(bot, catalog, { ...current, modelsKnown: false }).fastIssue, 'fast-unknown')
+  assert.equal(choices(bot, catalog, { ...current, model: '' }).fastIssue, 'model-unknown')
+  assert.equal(
+    choices(bot, catalog, { ...current, fastModeSupport: { supported: false } }).fastIssue,
+    'fast-restricted'
+  )
+  assert.equal(
+    choices(bot, catalog, { ...current, models: [{ id: 'm', serviceTiers: [] }] }).fastIssue,
+    'fast-unsupported'
+  )
+  const client = new Orca(
+    async () => ({ kind: 'chat', orcaSessionId: 'chat', agent: 'other' }),
+    async () => assert.fail()
+  )
+  await assert.rejects(client.set(bot, 'fast', 'on', s, 'chat'), /agent-mismatch/)
+  client.run = async () => ({ kind: 'chat', orcaSessionId: 'chat', agent: 'codex' })
+  let calls = 0
+  client.rpc = async (method) => {
+    assert.equal(method, 'agentSession.options')
+    if (++calls === 1) throw Error('unavailable')
+    return { current: { model: 'm' }, models: [model] }
+  }
+  assert.equal((await client.fast(bot, 'chat', s)).choice.tier, 'fast')
+  assert.equal(calls, 2)
+  client.history = async () => ({ working: true, fence: 1, items: [] })
+  await assert.rejects(client.set(bot, 'fast', 'on', s, 'chat'), /busy/)
+  client.history = async () => ({ working: false, fence: -1, items: [] })
+  await assert.rejects(client.set(bot, 'fast', 'on', s, 'chat'), /target-changed/)
+  await assert.rejects(client.fast(bot, 'chat', AbortSignal.abort(Error('cancelled'))), /cancelled/)
+})
+test('boolean Fast requires support and a matching readback, with no write retries', async () => {
+  let enabled = false
+  const writes: string[] = []
+  const client = new Orca(
+    async () => assert.fail(),
+    async (method, data) => {
+      assert.equal(method, 'agentSession.setOption')
+      const { key, value } = data as ReturnType<typeof optionIntent>
+      assert.equal(key, 'fastMode')
+      writes.push(value)
+      enabled = true
+      return { ok: true }
+    }
+  )
+  const provider = { ...bot, agent: 'claude' }
+  client.session = async () => ({
+    model: 'm',
+    fastMode: enabled,
+    fastModeSupport: { supported: true },
+    models: [{ id: 'm', supportsFastMode: true }]
+  })
+  client.history = async () => ({ items: [], fence: 3, working: false })
+  await client.set(provider, 'fast', 'on', s, 'chat')
+  await assert.rejects(client.set(provider, 'fast', 'off', s, 'chat'), /readback-failed/)
+  client.session = async () => ({ model: 'm', models: [{ id: 'm', supportsFastMode: false }] })
+  await assert.rejects(client.set(provider, 'fast', 'off', s, 'chat'), /fast-unsupported/)
+  assert.deepEqual(writes, ['true', 'false'])
 })

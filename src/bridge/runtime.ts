@@ -84,6 +84,7 @@ export class Runtime {
     return {
       config,
       bindings,
+      settingsRevision: this.bridge.settingsRevision,
       logs: logs.map((l) => ({ at: l.at, text: l[this.locale] })),
       locale: this.locale,
       mode: this.mode,
@@ -250,6 +251,7 @@ export class Runtime {
   async logout() {
     await this.stop()
     this.state = initial()
+    this.bridge.settingsRevision = {}
     this.mode = 'offline'
     await this.save()
   }

@@ -63,16 +63,25 @@ async function dispatch(r: Runtime, input: Record<string, unknown>, s: AbortSign
     if (!bot) throw Error('no-bot')
     if (action === 'inspect') {
       const binding = state.bindings[bot.id]
-      const [chats, catalog, page, options] = await Promise.all([
+      const [chats, catalog, page, current] = await Promise.all([
         client.chats(bot, s),
-        client.catalog(bot, s),
+        client.catalog(bot, s).catch(() => undefined),
         binding ? client.history(binding.id, s, 1).catch(() => undefined) : undefined,
-        binding ? client.session(bot, binding.id, s).catch(() => undefined) : undefined
+        binding ? client.session(bot, binding.id, s) : undefined
       ])
-      const current = options
+      s.throwIfAborted()
+      // A failed launch catalog must not hide independent session controls.
+      const choice = choices(bot, catalog ?? { agents: [], models: [] }, current)
+      if (!catalog) {
+        choice.options.model = []
+        choice.options.effort = []
+      }
       return {
         chats,
-        choice: choices(bot, catalog, current),
+        bindingId: binding?.id,
+        catalogUnavailable: !catalog,
+        choice,
+        fastMessage: choice.fastIssue ? describe(Error(choice.fastIssue)) : undefined,
         usage: activeContext(page),
         live: current
           ? [
@@ -96,6 +105,8 @@ async function dispatch(r: Runtime, input: Record<string, unknown>, s: AbortSign
           const field = input.field as Field
           if (!['agent', 'model', 'fast', 'effort'].includes(field)) throw Error('invalid')
           const id = field === 'fast' ? (await bridge.target(bot, s)).b.id : undefined
+          if (field === 'fast' && input.chat !== undefined && input.chat !== id)
+            throw Error('target-changed')
           await client.set(bot, field, String(input.value), s, id)
           break
         }

@@ -6,9 +6,10 @@ import { runInNewContext } from 'node:vm'
 import { readFile } from 'node:fs/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Runtime } from './bridge/runtime.ts'
+import { fresh } from './bridge/idle.ts'
 import { request } from './worker.ts'
 
-async function mount(bots = [{ id: 'demo', name: 'Demo' }]) {
+async function mount(bots = [{ id: 'demo', name: 'Demo' }], setup?: (r: Runtime) => void) {
   const html = await readFile('panel/index.html', 'utf8')
   const body = html.split('<body>')[1].split('<script')[0]
   const script = await readFile('panel/panel.js', 'utf8')
@@ -82,6 +83,7 @@ async function mount(bots = [{ id: 'demo', name: 'Demo' }]) {
   }
   const r = new Runtime('unused')
   r.save = async () => {}
+  setup?.(r)
   const calls: Record<string, unknown>[] = []
   let theme!: (e: object) => Promise<void>, changed!: () => Promise<void>
   const orca = {
@@ -98,6 +100,8 @@ async function mount(bots = [{ id: 'demo', name: 'Demo' }]) {
         calls.push(data)
         if (typeof data.locale === 'string') r.hostLanguage = data.locale
         if (data.action === 'bots') return bots
+        if (setup && (data.action === 'inspect' || data.action === 'set'))
+          return structuredClone(await request(r, data, new AbortController().signal))
         if (data.action === 'inspect')
           return {
             chats: [{ id: 'a', title: 'A', home: false }],
@@ -108,7 +112,7 @@ async function mount(bots = [{ id: 'demo', name: 'Demo' }]) {
       }
     }
   }
-  const context = { orca, document: doc, Option, NodeFilter: { SHOW_TEXT: 4 }, setTimeout }
+  const context = { orca, document: doc, Option, NodeFilter: { SHOW_TEXT: 4 }, setTimeout, clearTimeout }
   runInNewContext(script, context)
   await delay(0)
   return { nodes, html, r, calls, orca, labels, originals, buttons, changed, theme, doc, context }
@@ -254,4 +258,129 @@ test('alias drafts survive background events and reject duplicate aliases', asyn
     assert.match(nodes.notice.textContent, /重复/)
     assert.deepEqual(r.state.config.botAliases, { a: 'Demo' })
   }
+})
+
+test('a transient Fast read recovers without a change event and stops retrying', async () => {
+  let ready = false
+  const { r, nodes, changed, context } = await mount(undefined, (r) => {
+    const client = r.bridge.client
+    client.bots = async () => [{ id: 'demo', name: 'Demo', agent: 'codex', folderWorkspaceId: 'f' }]
+    client.chats = async () => [{ id: 'a', title: 'A', home: false, closed: false, lastActivityAt: 1 }]
+    client.catalog = async () => ({ agents: ['codex'], models: [] })
+    client.history = async () => ({ items: [], fence: 1, working: false })
+    client.session = async () =>
+      ready ? { model: 'm', models: [{ id: 'm', supportsFastMode: true }], fastMode: true } : {}
+  })
+  r.state.bindings.demo = fresh('a', 'A')
+  const timers: (() => Promise<void>)[] = []
+  Object.assign(context, { setTimeout: (callback: () => Promise<void>) => timers.push(callback) })
+  await changed()
+  assert.equal(nodes.fast.disabled, true)
+  ready = true
+  assert.equal(timers.length, 1)
+  await timers.shift()!()
+  assert.equal(nodes.fast.value, 'on')
+  assert.equal(nodes.fast.disabled, false)
+  assert.equal(timers.length, 0)
+})
+
+test('a finished Home turn refreshes live settings alongside usage and ignores a late inspect after rebind', async () => {
+  let tier = 'priority'
+  const home = fresh('home', 'Home', true)
+  let active = false
+  const { nodes, r, changed, calls, orca, doc } = await mount(undefined, (r) => {
+    r.state.config.allowHome = true
+    r.state.bindings.demo = home
+    const client = r.bridge.client
+    client.bots = async () => [{ id: 'demo', name: 'Demo', agent: 'codex', folderWorkspaceId: 'folder' }]
+    client.chats = async () =>
+      [home, fresh('side', 'Side')].map(({ id, title, home }) => ({
+        id,
+        title,
+        home,
+        closed: false,
+        lastActivityAt: 1
+      }))
+    client.catalog = async () => ({ agents: ['codex'], models: [] })
+    client.session = async (_bot, id) =>
+      active
+        ? {
+            model: id,
+            effort: 'high',
+            serviceTier: tier,
+            models: [{ id, serviceTiers: [{ value: 'priority', label: 'Fast' }] }]
+          }
+        : { problem: 'session-unavailable' }
+    client.history = async () => ({
+      items: [],
+      working: false,
+      fence: 1,
+      latestTurn: {
+        turn: {
+          state: 'done',
+          turnId: 'turn',
+          contextUsage: { used: { kind: 'report', usedTokens: 20499 } }
+        }
+      }
+    })
+    client.rpc = async (method, data) => {
+      assert.equal(method, 'agentSession.setOption')
+      tier = (data as { value: string }).value
+      return { ok: true }
+    }
+  })
+  assert.equal(nodes.fast.disabled, true)
+  assert.match(nodes.fast.options[0].text, /读取对话设置失败/)
+  active = true
+  home.turns++
+  home.usage = { tokens: 20499, estimated: false }
+  nodes.chat.focus()
+  nodes.chat.value = 'side'
+  await changed()
+  assert.equal(nodes.chat.value, 'side')
+  assert.match(nodes.target.textContent, /Home\nhome · high · priority\n上下文 20,499 tokens/)
+  assert.equal(nodes.fast.value, 'on')
+  assert.equal(nodes.fast.disabled, false)
+  doc.activeElement = null
+  nodes.fast.value = 'off'
+  await nodes.fast.onchange()
+  assert.equal(tier, 'default')
+  assert.equal(calls.find((c) => c.action === 'set')?.chat, 'home')
+  assert.equal(nodes.fast.value, 'off')
+  tier = 'priority'
+  r.bridge.settingsRevision.demo = 1
+  r.bridge.client.catalog = async () => {
+    throw Error('launch catalog unavailable')
+  }
+  await changed()
+  assert.equal(nodes.fast.value, 'on')
+  assert.equal(nodes.model.disabled, true)
+  assert.match(nodes.notice.textContent, /读取机器人默认选项失败/)
+  const count = () => calls.filter((c) => c.action === 'inspect').length
+  const before = count()
+  await changed()
+  assert.equal(count(), before)
+  let release!: () => void
+  const block = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const send = orca.plugin.request
+  orca.plugin.request = async (name, data) => {
+    const response = await send(name, data)
+    if (data.action === 'inspect' && count() === before + 1) await block
+    return response
+  }
+  const old = nodes.refresh.onclick()
+  await delay(0)
+  r.state.bindings.demo = fresh('side', 'Side')
+  tier = 'default'
+  await changed()
+  release()
+  await old
+  assert.match(nodes.target.textContent, /Side\nside · high · default/)
+  assert.equal(nodes.fast.value, 'off')
+  delete r.state.bindings.demo
+  await changed()
+  assert.equal(nodes.fast.disabled, true)
+  assert.match(nodes.fast.options[0].text, /请先绑定/)
 })

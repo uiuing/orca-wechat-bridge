@@ -104,6 +104,18 @@ const messages: Record<string, [string, string]> = {
   'no-chat': ['请先在面板绑定对话，或发送 /new。', 'Bind a chat in the panel or send /new.'],
   'target-changed': ['目标已变更，请刷新后重试。', 'Target changed. Refresh and try again.'],
   'choice-unavailable': ['此选项不可用。', 'This option is unavailable.'],
+  'agent-mismatch': [
+    '对话与机器人使用的 Agent 不同，请重新绑定。',
+    'Agent mismatch. Bind a matching chat.'
+  ],
+  'session-unavailable': [
+    '读取对话设置失败，请刷新。',
+    'Could not read chat settings. Refresh to retry.'
+  ],
+  'model-unknown': ['Orca 尚未报告对话模型。', 'Orca has not reported the chat model yet.'],
+  'fast-unknown': ['Orca 尚未报告 Fast 支持情况。', 'Orca has not reported Fast support yet.'],
+  'fast-unsupported': ['当前模型不支持 Fast。', 'This model does not support Fast.'],
+  'fast-restricted': ['当前对话或账号不支持 Fast。', 'Fast is unavailable for this chat or account.'],
   'readback-failed': ['未能确认更改，请刷新后核对。', 'Could not verify the change. Refresh to check.'],
   'create-refused': ['Orca 未能创建对话。', 'Orca declined chat creation.'],
   'create-unverified': [

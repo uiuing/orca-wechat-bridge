@@ -20,6 +20,8 @@ export interface Host {
 }
 export class Bridge {
   progress?: Progress
+  // In-memory only. A WeChat settings command does not advance the chat's turn.
+  settingsRevision: Record<string, number> = {}
   host: Host
   client: Orca
   queue = new Queue()
@@ -173,10 +175,14 @@ export class Bridge {
     await this.host.save()
   }
   async menu(bot: Bot, field: Field | undefined, s: AbortSignal) {
+    if (field === 'fast') {
+      const { b } = await this.target(bot, s)
+      const { choice } = await this.client.fast(bot, b.id, s)
+      if (choice.fastIssue) return this.say(...describe(Error(choice.fastIssue)))
+      return '/fast · ' + choice.current.fast + '\n' + choice.options.fast.join(' · ')
+    }
     const binding = this.state.bindings[bot.id]
-    const session = binding
-      ? await this.client.session(bot, binding.id, s).catch(() => undefined)
-      : undefined
+    const session = binding ? await this.client.session(bot, binding.id, s) : undefined
     const pick = choices(bot, await this.client.catalog(bot, s), session)
     if (field)
       return (
@@ -188,7 +194,10 @@ export class Bridge {
         (pick.options[field].join(' · ') || this.say('此模型未报告支持', 'Unsupported for this model'))
       )
     return Object.entries(pick.current)
-      .map(([k, v]) => k + ' ' + v)
+      .map(
+        ([k, v]) =>
+          k + ' ' + (k === 'fast' && pick.fastIssue ? this.say(...describe(Error(pick.fastIssue))) : v)
+      )
       .join(' · ')
   }
   list(bots: Bot[]) {
@@ -314,6 +323,7 @@ export class Bridge {
           if (field && arg) {
             const id = field === 'fast' ? (await this.target(bot, s)).b.id : undefined
             await this.client.set(bot, field, arg, s, id)
+            this.settingsRevision[bot.id] = (this.settingsRevision[bot.id] ?? 0) + 1
             if (field === 'fast')
               return send(
                 bot.name +

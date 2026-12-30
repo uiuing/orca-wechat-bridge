@@ -9,7 +9,7 @@ import { fresh, deadline } from './idle.ts'
 import { Link, type Incoming } from '../ilink/client.ts'
 import { request } from '../worker.ts'
 import { store, outbox } from './files.ts'
-import type { Bot } from '../orca/client.ts'
+import { Orca, type Bot } from '../orca/client.ts'
 import type { Page } from '../orca/turn.ts'
 
 const bots: Bot[] = ['Alpha', 'Beta', 'Idle'].map((name) => ({
@@ -189,6 +189,51 @@ test('read commands, failed inputs and empty mentions leave the binding and acti
     }
     await assert.rejects(run('failed'), /turn-failed/)
     assert.deepEqual([b.last, b.checked, b.turns], [1, true, 1])
+  }))
+test('WeChat Fast uses the bound model, reports read errors and never writes to a replacement chat', () =>
+  fixture(async (r, l, sent) => {
+    const run = (text: string) => r.bridge.handle(l, message(text), signal)
+    const client = r.bridge.client
+    const bot = { ...bots[0], agent: 'codex' }
+    client.bots = async () => [bot]
+    client.session = Orca.prototype.session
+    client.run = async () => ({ kind: 'chat', orcaSessionId: 'Alpha', agent: 'codex' })
+    client.catalog = async () => {
+      throw Error('not the session catalog')
+    }
+    let reads = 0,
+      writes = 0,
+      tier = 'default'
+    client.rpc = async (method, data) => {
+      if (method === 'agentSession.options') {
+        if (++reads <= 2) throw Error('private diagnostic')
+        return {
+          current: { model: 'bound', serviceTier: tier },
+          models: [{ id: 'bound', serviceTiers: [{ value: 'priority', label: 'Fast' }] }]
+        }
+      }
+      assert.equal(method, 'agentSession.setOption')
+      writes++
+      tier = (data as { value: string }).value
+      return { ok: true }
+    }
+    await run('/fast')
+    assert.match(sent.at(-1)!, /Could not read chat settings/)
+    assert.doesNotMatch(sent.at(-1)!, /private|Unsupported/)
+    await run('/fast')
+    assert.match(sent.at(-1)!, /\/fast · off\non · off/)
+    await run('/fast on')
+    assert.equal(tier, 'priority')
+    assert.equal(r.snapshot().settingsRevision.Alpha, 1)
+    await run('/fast')
+    assert.match(sent.at(-1)!, /\/fast · on/)
+    await assert.rejects(
+      request(r, { action: 'set', bot: 'Alpha', field: 'fast', value: 'off', chat: 'previous' }, signal),
+      /target-changed/
+    )
+    assert.equal(writes, 1)
+    delete r.state.bindings.Alpha
+    await assert.rejects(run('/fast'), /no-chat/)
   }))
 test('only explicit new changes a binding across compaction, inactivity and repeated turns', () =>
   fixture(async (r, l, sent) => {

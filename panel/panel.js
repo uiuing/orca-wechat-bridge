@@ -60,7 +60,10 @@ while (walker.nextNode()) {
 let view,
   bots = [],
   detail,
-  detailBot,
+  detailKey,
+  detailStamp,
+  retryTimer,
+  viewVersion = 0,
   version = 0
 const t = (zh, en) => (view?.locale === 'en' ? en : zh)
 const dirty = new Set()
@@ -125,6 +128,13 @@ function drawProgress() {
   toggle.checked =
     savingProgress?.id === id ? savingProgress.checked : view.config.progressUpdates.bots[id] === true
 }
+function bindingKey(id) {
+  return JSON.stringify([id, view.bindings[id]?.id])
+}
+function bindingStamp(id) {
+  const b = view.bindings[id]
+  return JSON.stringify([b?.last, b?.turns, b?.compactAt, b?.usage, view.settingsRevision?.[id]])
+}
 function drawDetail() {
   const id = $('bot').value,
     b = view.bindings[id]
@@ -132,19 +142,21 @@ function drawDetail() {
   const main = bots.find((bot) => bot.id === view.config.defaultBot)
   $('defaultHint').textContent = t('默认 · ', 'Default · ') + (main?.name || t('尚未设置', 'None'))
   const options = (detail?.chats ?? []).filter((c) => !c.home || view.config.allowHome)
-  select(
-    'chat',
-    [
-      ['', t('选择对话', 'Choose a chat')],
-      ...options.map((c) => [
-        c.id,
-        (c.home ? t('主聊天 · ', 'Home · ') : '') + (c.title || c.id.slice(0, 8))
-      ])
-    ],
-    b?.id || '',
-    !id
-  )
-  const u = b?.usage
+  if (document.activeElement !== $('chat') || !detail)
+    select(
+      'chat',
+      [
+        ['', t('选择对话', 'Choose a chat')],
+        ...options.map((c) => [
+          c.id,
+          (c.home ? t('主聊天 · ', 'Home · ') : '') + (c.title || c.id.slice(0, 8))
+        ])
+      ],
+      b?.id || '',
+      !id
+    )
+  const fresh = detail && detail.stamp === bindingStamp(id)
+  const u = fresh ? detail.usage : b?.usage
   const usage = u
     ? t('上下文 ', 'Context ') + (u.estimated ? '≈ ' : '') + u.tokens.toLocaleString('en-US') + ' tokens'
     : t('暂无上下文用量，跳过自动压缩。', 'Context unavailable. Auto-compaction skipped.')
@@ -152,7 +164,7 @@ function drawDetail() {
   $('target').textContent = b
     ? detail && !bound
       ? t('绑定已失效，请重新选择。', 'Chat unavailable. Choose another chat.')
-      : [t('已绑定 · ', 'Bound · ') + (bound?.title || b.title), detail?.live, usage]
+      : [t('已绑定 · ', 'Bound · ') + (bound?.title || b.title), fresh && detail.live, usage]
           .filter(Boolean)
           .join('\n')
     : t('未绑定，消息不会发往主聊天。', 'Unbound. No messages go to Home.')
@@ -164,19 +176,21 @@ function drawDetail() {
       default: t('跟随默认', 'Default'),
       on: t('开启', 'On'),
       off: t('关闭', 'Off'),
-      'n/a': b ? t('暂不可用', 'Unavailable') : t('请先绑定', 'Bind a chat first')
+      'n/a': b && detail?.fastMessage ? t(...detail.fastMessage) : t('请先绑定', 'Bind a chat first')
     }
     const rows = values.includes(current) ? values : [current ?? '…', ...values]
     select(
       field,
       rows.map((x) => [x, Object.hasOwn(dict, x) ? dict[x] : x]),
       current,
-      !values.length
+      !values.length || (field === 'fast' && (!bound || !fresh))
     )
   }
+  $('fast').title = b && detail?.fastMessage ? t(...detail.fastMessage) : ''
   buttons()
 }
-function render(next, init = false) {
+function render(next, refreshDetail = true) {
+  ++viewVersion
   const localeChanged = view && view.locale !== next.locale
   view = next
   translate()
@@ -249,22 +263,46 @@ function render(next, init = false) {
     })
   )
   $('empty').hidden = !!view.logs.length
-  if (init || document.activeElement !== $('chat')) drawDetail()
+  const id = $('bot').value
+  const changedChat = detailKey !== bindingKey(id)
+  if (changedChat) detail = undefined
+  drawDetail()
+  // A save also fires for logs and inbox cursors. Only inspect relevant changes.
+  if (refreshDetail && id && (changedChat || detailStamp !== bindingStamp(id))) return inspect()
 }
-async function inspect() {
+async function inspect(retries = 2) {
+  clearTimeout(retryTimer)
   const id = $('bot').value,
+    key = bindingKey(id),
     n = ++version
-  if (detailBot !== id) {
+  if (detailKey !== key) {
     detail = undefined
-    detailBot = id
+    detailKey = key
     drawDetail()
   }
+  detailStamp = bindingStamp(id)
   if (!id) return
   const data = await api('inspect', { bot: id })
-  if (n === version && id === $('bot').value) {
-    detail = data
-    if (view.bindings[id]) view.bindings[id].usage = data.usage
+  if (
+    n === version &&
+    id === $('bot').value &&
+    key === bindingKey(id) &&
+    data.bindingId === view.bindings[id]?.id
+  ) {
+    detail = { ...data, stamp: detailStamp }
+    if (data.catalogUnavailable)
+      notice(t('读取机器人默认选项失败，请刷新。', 'Could not read bot defaults. Refresh to retry.'))
     drawDetail()
+    if (
+      retries > 0 &&
+      ['session-unavailable', 'model-unknown', 'fast-unknown'].includes(data.choice.fastIssue)
+    )
+      retryTimer = setTimeout(
+        guard(async () => {
+          if (n === version) await inspect(retries - 1)
+        }),
+        retries === 2 ? 1500 : 5000
+      )
   }
 }
 function drawBots(chosen) {
@@ -283,7 +321,7 @@ async function refresh() {
   await inspect()
 }
 async function save(patch) {
-  render(await api('configure', { patch }))
+  await render(await api('configure', { patch }))
   notice(t('已保存', 'Saved'))
 }
 for (const id of ['login', 'start', 'drain', 'stop', 'logout']) {
@@ -299,22 +337,24 @@ for (const id of ['login', 'start', 'drain', 'stop', 'logout']) {
       setTimeout(() => delete $('logout').dataset.confirm, 5000)
       return
     }
-    render(await api(id))
+    await render(await api(id))
   })
 }
 $('verify').onsubmit = guard(async () => {
-  render(await api('verify', { code: $('code').value }))
+  await render(await api('verify', { code: $('code').value }))
   $('code').value = ''
 })
-$('refresh').onclick = guard(refresh)
-$('bot').onchange = guard(inspect)
+$('refresh').onclick = guard(async () => {
+  await render(await api('view'), false)
+  await refresh()
+})
+$('bot').onchange = guard(() => inspect())
 $('chat').onchange = buttons
 for (const id of ['bind', 'create', 'unbind', 'makeDefault']) {
   $(id).onclick = guard(async () => {
-    render(
+    await render(
       await api(id === 'makeDefault' ? 'default' : id, { bot: $('bot').value, chat: $('chat').value })
     )
-    await inspect()
   })
 }
 for (const field of ['agent', 'model', 'effort', 'fast']) {
@@ -323,7 +363,12 @@ for (const field of ['agent', 'model', 'effort', 'fast']) {
       bot = $('bot').value
     $(field).disabled = true
     try {
-      await api('set', { bot, field, value })
+      await api('set', {
+        bot,
+        field,
+        value,
+        ...(field === 'fast' ? { chat: view.bindings[bot]?.id } : {})
+      })
       notice(
         field === 'fast'
           ? t('已确认 Fast 设置，绑定对话下轮生效。', 'Fast verified for the next turn in this chat.')
@@ -418,17 +463,20 @@ for (const id of ['idle', 'tokens', 'custom', 'minutes']) {
 }
 orca.plugin.on(
   'changed',
-  guard(async () => render(await api('view')))
+  guard(async () => {
+    const n = ++viewVersion
+    const latest = await api('view')
+    if (n !== viewVersion) return
+    await render(latest)
+  })
 )
 orca.on(
   'theme',
   guard(async () => {
-    const previous = view?.locale
-    render(await api('view', { locale: hostLocale() }))
-    if (previous && previous !== view.locale) drawDetail()
+    await render(await api('view', { locale: hostLocale() }))
   })
 )
 void guard(async () => {
-  render(await api('view', { locale: hostLocale() }), true)
+  await render(await api('view', { locale: hostLocale() }), false)
   await refresh()
 })()

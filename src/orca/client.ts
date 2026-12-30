@@ -1,4 +1,5 @@
 import { command, local, createIntent, optionIntent } from './transport.ts'
+import { setTimeout as delay } from 'node:timers/promises'
 import { extract, findTurn, journalAnswer, type Cursor, type Page, type Entry } from './turn.ts'
 
 export interface Bot {
@@ -34,28 +35,49 @@ export interface SessionOptions {
   fastMode?: boolean
   serviceTier?: string
   effort?: string
+  models?: Model[]
+  modelsKnown?: false
+  fastModeSupport?: { supported: boolean; reason?: string }
+  problem?: 'agent-mismatch' | 'session-unavailable' | 'target-changed'
+}
+function fastControl(session: SessionOptions | undefined, live: Model | undefined) {
+  if (!session) return { issue: 'no-chat' }
+  if (session.problem) return { issue: session.problem }
+  if (!session.model) return { issue: 'model-unknown' }
+  const support = session.fastModeSupport
+  if (support?.supported === false && support.reason !== 'model-not-supported')
+    return { issue: 'fast-restricted' }
+  if (session.modelsKnown === false) return { issue: 'fast-unknown' }
+  if (support?.supported === false || live?.supportsFastMode === false)
+    return { issue: 'fast-unsupported' }
+  const tier = live?.serviceTiers?.find(
+    (t) => t.value === 'priority' || t.value.toLowerCase() === 'fast' || t.label.toLowerCase() === 'fast'
+  )
+  if (tier) return { tier: tier.value }
+  if (live?.serviceTiers?.length) return { issue: 'fast-unsupported' }
+  if (live?.supportsFastMode) return {}
+  return { issue: live?.serviceTiers ? 'fast-unsupported' : 'fast-unknown' }
 }
 export function choices(bot: Bot, c: Catalog, session?: SessionOptions) {
+  // The chat can be pinned to a different account than the bot's launch picker.
   const live = c.models.find((m) => m.id === session?.model)
+  const selected = session?.models ? session.models.find((m) => m.id === session.model) : live
   const model = bot.launch?.model
     ? c.models.find((m) => m.id === bot.launch?.model)
     : (c.models.find((m) => m.isDefault) ?? live ?? c.models[0])
-  const tier = live?.serviceTiers?.find(
-    (t) => t.value === 'priority' || t.label.toLowerCase() === 'fast'
-  )
-  const fast = Boolean(tier || live?.supportsFastMode)
+  const { tier, issue } = fastControl(session, selected)
   const opts = bot.launch?.options
   const current = {
     agent: bot.agent,
     model: bot.launch?.model ?? 'default',
     effort: opts?.effort ?? 'default',
-    fast: !fast
+    fast: issue
       ? 'n/a'
       : tier
-        ? session?.serviceTier === tier.value
+        ? session?.serviceTier === tier ||
+          (session?.serviceTier === undefined && session?.fastMode === true)
           ? 'on'
-          : session?.serviceTier === 'default' ||
-              (session?.serviceTier === undefined && session?.fastMode !== true)
+          : session?.serviceTier === 'default' || session?.serviceTier === undefined
             ? 'off'
             : 'default'
         : session?.fastMode === true
@@ -66,13 +88,14 @@ export function choices(bot: Bot, c: Catalog, session?: SessionOptions) {
   }
   return {
     current,
-    tier: tier?.value,
+    tier,
+    fastIssue: issue,
     labels: Object.fromEntries(c.models.map((m) => [m.id, m.label || m.id])),
     options: {
       agent: c.agents,
       model: ['default', ...c.models.map((m) => m.id)],
       effort: ['default', ...(model?.efforts?.map((e) => e.value) ?? [])],
-      fast: fast ? ['on', 'off'] : []
+      fast: issue ? [] : ['on', 'off']
     }
   }
 }
@@ -120,18 +143,48 @@ export class Orca {
     const models = catalog.find((m: { agent: string }) => m.agent === bot.agent)?.models ?? []
     return { agents: installed.agents.map((a: { id: string }) => a.id), models }
   }
-  async session(bot: Bot, id: string, s: AbortSignal): Promise<SessionOptions | undefined> {
-    const read = await this.read(id, s)
-    if (read.agent !== bot.agent) return undefined
-    return (await this.options(id, s))?.current
+  async session(bot: Bot, id: string, s: AbortSignal): Promise<SessionOptions> {
+    // At rest the host reads saved listings. Ask for the chat's own listing,
+    // then re-read current so the host resolves the folder default and effective tier.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      s.throwIfAborted()
+      try {
+        const read = await this.read(id, s, 1)
+        if (read.agent !== bot.agent) return { problem: 'agent-mismatch' }
+        const result = await this.options(id, s)
+        if (!result?.current) throw Error('session-unavailable')
+        const { current, models, modelsKnown, fastModeSupport } = result
+        const session: SessionOptions = { ...current, models, modelsKnown, fastModeSupport }
+        const selected = session.models?.find((m) => m.id === current.model)
+        const missing =
+          !current.model || (models && fastControl(session, selected).issue === 'fast-unknown')
+        if (attempt || bot.agent !== 'codex' || !missing) return session
+        const params = { sessionId: id, agent: bot.agent }
+        const listing = await this.rpc('agentSession.modelCatalog', params, s)
+        if (listing.listingInProgress && !listing.waitExpired)
+          await this.rpc('agentSession.modelCatalog', { ...params, waitForListing: true }, s)
+      } catch (error) {
+        s.throwIfAborted()
+        if (error instanceof Error && error.message === 'target-changed')
+          return { problem: 'target-changed' }
+        if (attempt) break
+        await delay(150, undefined, { signal: s })
+      }
+    }
+    return { problem: 'session-unavailable' }
+  }
+  async fast(bot: Bot, id: string, signal: AbortSignal) {
+    const current = await this.session(bot, id, signal)
+    // Older hosts may omit the session inventory entirely.
+    const catalog =
+      current.models || current.problem ? { models: [], agents: [] } : await this.catalog(bot, signal)
+    return { current, choice: choices(bot, catalog, current) }
   }
   async set(bot: Bot, field: Field, value: string, signal: AbortSignal, id?: string) {
-    const catalog = await this.catalog(bot, signal)
-    const current = field === 'fast' && id ? await this.session(bot, id, signal) : undefined
-    const choice = choices(bot, catalog, current)
-    if (!choice.options[field].includes(value)) throw Error('choice-unavailable')
     if (field === 'fast') {
       if (!id) throw Error('no-chat')
+      const { current, choice } = await this.fast(bot, id, signal)
+      if (!choice.options.fast.includes(value)) throw Error(choice.fastIssue ?? 'choice-unavailable')
       const page = await this.history(id, signal, 1)
       if (page.working !== false) throw Error('busy')
       if (!Number.isSafeInteger(page.fence) || page.fence < 0) throw Error('target-changed')
@@ -142,15 +195,18 @@ export class Orca {
         optionIntent(id, page.fence, key, next),
         signal
       )
-      const after = await this.session(bot, id, signal)
+      const after = await this.fast(bot, id, signal)
       if (
         !result.ok ||
-        after?.model !== current?.model ||
-        choices(bot, catalog, after).current.fast !== value
+        after.current.model !== current.model ||
+        after.choice.tier !== choice.tier ||
+        after.choice.current.fast !== value
       )
         throw Error('readback-failed')
       return bot
     }
+    const catalog = await this.catalog(bot, signal)
+    if (!choices(bot, catalog).options[field].includes(value)) throw Error('choice-unavailable')
     await this.run(['bot', 'set', '--bot', bot.id, '--' + field, value], signal, 90000)
     const saved = (await this.bots(signal)).find((b) => b.id === bot.id)
     if (!saved || choices(saved, catalog).current[field] !== value) throw Error('readback-failed')
@@ -180,9 +236,10 @@ export class Orca {
   }
   async read(
     id: string,
-    s: AbortSignal
+    s: AbortSignal,
+    limit = 100
   ): Promise<{ entries: Entry[]; state?: string; limited: boolean; agent: string }> {
-    const r = await this.run(['agent', 'read', 'orca_session_id:' + id, '--limit', '100'], s)
+    const r = await this.run(['agent', 'read', 'orca_session_id:' + id, '--limit', String(limit)], s)
     if (r.kind !== 'chat' || r.orcaSessionId !== id) throw Error('target-changed')
     return r
   }

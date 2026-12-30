@@ -9,6 +9,7 @@ export type Method =
   | 'agentSession.setOption'
   | 'agentSession.history'
   | 'agentSession.options'
+  | 'agentSession.modelCatalog'
   | 'agentSession.create'
 const max = 16 * 1024 * 1024
 function result(raw: string) {
