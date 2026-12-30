@@ -60,6 +60,11 @@ export class Runtime {
     await privateDir(this.dir)
     const saved = await readJson<Partial<State>>(this.dir, 'state', {})
     this.state = { ...initial(), ...saved, config: restoreConfig(saved.config) }
+    // Restore only current binding fields. Obsolete metadata stays out of snapshots and future writes.
+    for (const [key, saved] of Object.entries(this.state.bindings)) {
+      const { id, title, home, last, turns, compactAt, usage, checked, retryAt } = saved
+      this.state.bindings[key] = { id, title, home, last, turns, compactAt, usage, checked, retryAt }
+    }
     this.mode = this.state.expired ? 'expired' : this.state.credentials ? 'paused' : 'offline'
     if (this.state.enabled && this.state.credentials && !this.state.expired) await this.start()
   }
@@ -84,8 +89,7 @@ export class Runtime {
       mode: this.mode,
       qr: this.qr,
       pairHint: this.pairHint,
-      verify: Boolean(this.code),
-      template: this.bridge.template
+      verify: Boolean(this.code)
     }
   }
   async pairLogin() {
@@ -150,13 +154,15 @@ export class Runtime {
   }
   async syncProgress() {
     this.bridge.progress?.recheck()
-    const { enabled, bots } = this.state.config.progressUpdates
+    const { bots } = this.state.config.progressUpdates
     const signal = this.receiver?.signal
-    if (!signal || signal.aborted || (!enabled && !Object.values(bots).some(Boolean)))
-      return this.disableProgress()
+    if (!signal || signal.aborted || !Object.values(bots).some(Boolean)) return this.disableProgress()
     if (this.bridge.progress) return
     const progress = new Progress()
+    let unavailable = false
     const failed = () => {
+      if (unavailable) return
+      unavailable = true
       progress.stop()
       if (this.bridge.progress === progress) {
         this.bridge.progress = undefined
@@ -168,8 +174,12 @@ export class Runtime {
       )
     }
     try {
-      const close = await listenProgress(this.dir, (request) => progress.submit(request), failed)
-      if (signal.aborted) return close()
+      const close = await listenProgress(
+        this.dir,
+        (request, signal) => progress.submit(request, signal),
+        failed
+      )
+      if (signal.aborted || unavailable) return close()
       this.closeProgress = close
       this.bridge.progress = progress
     } catch {

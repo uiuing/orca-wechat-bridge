@@ -6,7 +6,7 @@ import { runInNewContext } from 'node:vm'
 import { readFile } from 'node:fs/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Runtime } from './bridge/runtime.ts'
-import { config } from './bridge/config.ts'
+import { request } from './worker.ts'
 
 async function mount(bots = [{ id: 'demo', name: 'Demo' }]) {
   const html = await readFile('panel/index.html', 'utf8')
@@ -81,6 +81,7 @@ async function mount(bots = [{ id: 'demo', name: 'Demo' }]) {
     }
   }
   const r = new Runtime('unused')
+  r.save = async () => {}
   const calls: Record<string, unknown>[] = []
   let theme!: (e: object) => Promise<void>, changed!: () => Promise<void>
   const orca = {
@@ -102,7 +103,7 @@ async function mount(bots = [{ id: 'demo', name: 'Demo' }]) {
             chats: [{ id: 'a', title: 'A', home: false }],
             choice: { options: { agent: ['test'] }, current: { agent: 'test' } }
           }
-        if (data.patch) r.state.config = config({ ...r.state.config, ...data.patch })
+        if (data.patch) await request(r, data, new AbortController().signal)
         return structuredClone(r.snapshot())
       }
     }
@@ -118,21 +119,15 @@ test('panel follows host locale, translates all static labels and binds only on 
   assert.match(html, /#qr\s*\{\s*background:\s*#ffffff/)
   for (const token of ['foreground', 'border', 'muted-foreground', 'destructive'])
     assert.ok(html.includes('--orca-' + token + ','))
-  assert.doesNotMatch(html, /id="(?:idle|prompt)" checked/)
+  assert.doesNotMatch(html, /id="(?:prompt|progress|template|rotateIdle|rotateTurns|daily)"/)
+  assert.match(
+    html,
+    /<details><summary>高级设置<\/summary>[^]*id="idle" checked[^]*id="home"[^]*<\/details>/
+  )
   assert.equal(nodes.status.textContent, '未连接')
-  assert.equal(nodes.idle.checked, false)
-  assert.equal(nodes.prompt.checked, false)
-  assert.equal(nodes.progress.checked, false)
-  assert.equal(nodes.botProgress.value, 'default')
-  nodes.progress.checked = true
-  await nodes.progress.onchange()
-  assert.equal(r.state.config.progressUpdates.enabled, true)
-  nodes.botProgress.value = 'off'
-  await nodes.botProgress.onchange()
-  assert.deepEqual(r.state.config.progressUpdates.bots, { demo: false })
-  nodes.botProgress.value = 'default'
-  await nodes.botProgress.onchange()
-  assert.deepEqual(r.state.config.progressUpdates.bots, {})
+  assert.equal(nodes.idle.checked, true)
+  assert.equal(nodes.home.checked, false)
+  assert.equal(nodes.botProgress.checked, false)
   assert.equal(nodes.format.checked, true)
   nodes.chat.value = 'a'
   await nodes.chat.onchange()
@@ -159,9 +154,52 @@ test('panel follows host locale, translates all static labels and binds only on 
   nodes.language.value = 'zh'
   await nodes.language.onchange()
   assert.equal(nodes.status.textContent, '未连接')
-  nodes.prompt.checked = true
-  await nodes.prompt.onchange()
-  assert.equal(r.state.config.wechatPrompt.enabled, true)
+  nodes.format.checked = false
+  await nodes.format.onchange()
+  assert.equal(r.state.config.formatOutboundMarkdown, false)
+})
+test('progress saves one bot, stays disabled across background renders and rolls back on failure', async () => {
+  const { nodes, r, orca, changed, calls } = await mount([
+    { id: 'a', name: 'A' },
+    { id: 'b', name: 'B' }
+  ])
+  const toggle = nodes.botProgress
+  const send = orca.plugin.request
+  let resume!: () => void
+  const hold = new Promise<void>((resolve) => {
+    resume = resolve
+  })
+  orca.plugin.request = async (name, data) => {
+    if (data.action === 'configure') await hold
+    return send(name, data)
+  }
+  toggle.checked = true
+  const pending = toggle.onchange()
+  assert.equal(toggle.disabled, true)
+  await changed()
+  assert.equal(toggle.checked, true)
+  assert.equal(toggle.disabled, true)
+  nodes.bot.value = 'b'
+  await nodes.bot.onchange()
+  assert.equal(toggle.checked, false)
+  assert.equal(toggle.disabled, true)
+  r.state.config.progressUpdates.bots.b = true
+  resume()
+  await pending
+  assert.equal(toggle.disabled, false)
+  assert.equal(toggle.checked, true)
+  assert.deepEqual(r.state.config.progressUpdates.bots, { a: true, b: true })
+  const sent = calls.filter((c) => c.action === 'configure')
+  assert.deepEqual(JSON.parse(JSON.stringify(sent)), [
+    { action: 'configure', patch: { progressUpdates: { bots: { a: true } } } }
+  ])
+  orca.plugin.request = async () => {
+    throw Error('unavailable')
+  }
+  toggle.checked = false
+  await toggle.onchange()
+  assert.equal(toggle.disabled, false)
+  assert.equal(toggle.checked, true)
 })
 test('changing language updates the empty bot selector beside the progress controls', async () => {
   const { nodes } = await mount([])
@@ -192,11 +230,7 @@ test('custom minutes survive changed events and invalid values revert to the sav
   assert.equal(r.state.config.idleCompaction.minContextTokens, 300000)
   for (const [key, bad, old] of [
     ['tokens', '3.5', '300'],
-    ['custom', '0', '87'],
-    ['rotateIdle', '-1', '0'],
-    ['rotateTurns', '1.2', '0'],
-    ['rotateIdle', '', '0'],
-    ['rotateTurns', '40000', '0']
+    ['custom', '0', '87']
   ]) {
     nodes[key].value = bad
     await nodes[key].onchange()
@@ -204,7 +238,7 @@ test('custom minutes survive changed events and invalid values revert to the sav
     assert.match(nodes.notice.textContent, /整数/)
   }
 })
-test('both HTML save buttons persist drafts, restore cleared prompts and reject duplicate aliases', async () => {
+test('alias drafts survive background events and reject duplicate aliases', async () => {
   const { r, nodes, buttons, changed } = await mount()
   const draft = async (id: string, text: string) => {
     nodes[id].value = text
@@ -213,15 +247,6 @@ test('both HTML save buttons persist drafts, restore cleared prompts and reject 
     assert.equal(nodes[id].value, text)
     await buttons[id].onclick()
   }
-  await draft('template', 'Custom text')
-  assert.equal(r.bridge.template, 'Custom text')
-  await draft('template', '')
-  assert.ok(r.bridge.template.length > 10)
-  assert.equal(nodes.template.value, r.bridge.template)
-  await draft('template', 'Another style')
-  await nodes.reset.onclick()
-  assert.equal(nodes.template.value, r.bridge.template)
-  assert.equal(r.state.config.wechatPrompt.enabled, false)
   await draft('aliases', ' a = Demo ')
   assert.deepEqual(r.state.config.botAliases, { a: 'Demo' })
   for (const repeat of ['a', 'A']) {

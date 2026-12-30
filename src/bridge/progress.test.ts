@@ -6,7 +6,9 @@ import { promisify } from 'node:util'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { createConnection } from 'node:net'
+import { mock } from 'node:test'
+import { open } from 'node:fs/promises'
+import { createConnection, Server } from 'node:net'
 import { request } from '../worker.ts'
 import { Link, type Incoming } from '../ilink/client.ts'
 import { Orca } from '../orca/client.ts'
@@ -53,7 +55,7 @@ async function fixture(work: (r: Runtime, link: Link, sent: string[]) => Promise
     process.env.HOME = process.env.USERPROFILE = home
     await r.init()
     r.state.credentials = { owner: 'owner', bot: 'sample', token: 'fixture' }
-    r.state.config.progressUpdates.enabled = true
+    r.state.config.progressUpdates.bots = { alpha: true, beta: true }
     const link = new Link(r.state.credentials)
     const sent: string[] = []
     link.typing = () => async () => {}
@@ -94,19 +96,32 @@ function register(r: Runtime, link: Link, registry: Progress, id = 'alpha', s = 
 test('progress is opt-in and independently overridable per bot', () => {
   const cfg = restoreConfig()
   assert.equal(progressEnabled(cfg, 'alpha'), false)
-  assert.equal(cfg.wechatPrompt.enabled, false)
-  assert.equal(cfg.idleCompaction.enabled, false)
+  assert.deepEqual(cfg.progressUpdates, { bots: {} })
+  assert.equal(cfg.idleCompaction.enabled, true)
   assert.equal(cfg.formatOutboundMarkdown, true)
   cfg.progressUpdates.bots.alpha = true
   assert.equal(progressEnabled(cfg, 'alpha'), true)
   assert.equal(progressEnabled(cfg, 'beta'), false)
-  cfg.progressUpdates.enabled = true
   cfg.progressUpdates.bots.beta = false
   assert.equal(progressEnabled(cfg, 'beta'), false)
-  assert.throws(() =>
-    restoreConfig({ ...cfg, progressUpdates: { enabled: true, bots: { alpha: 1 as any } } })
-  )
+  assert.throws(() => restoreConfig({ ...cfg, progressUpdates: { bots: { alpha: 1 as any } } }))
 })
+
+test('configure rejects malformed patches and merges just the named bots', () =>
+  fixture(async (r) => {
+    const configure = (patch: unknown) => request(r, { action: 'configure', patch }, signal)
+    for (const bad of [null, [], 1, 'x']) {
+      await assert.rejects(configure(bad), /invalid/)
+      await assert.rejects(configure({ progressUpdates: bad }), /invalid/)
+      await assert.rejects(configure({ progressUpdates: { bots: bad } }), /invalid/)
+    }
+    await assert.rejects(configure({ progressUpdates: { bots: { alpha: 1 } } }), /invalid/)
+    assert.deepEqual(r.state.config.progressUpdates.bots, { alpha: true, beta: true })
+    await Promise.all(
+      ['alpha', 'beta'].map((id) => configure({ progressUpdates: { bots: { [id]: false } } }))
+    )
+    assert.deepEqual(r.state.config.progressUpdates.bots, { alpha: false, beta: false })
+  }))
 
 test('turn references wait for receipts, enforce owner, job, binding and session, and deduplicate atomically', () =>
   fixture(async (r, link, sent) => {
@@ -199,6 +214,11 @@ test('progress media is validated and snapshotted before admission, and content 
       assert.equal(await p.submit({ ...update, file: join(r.dir, 'private') }), 'rejected')
       assert.equal(await p.submit(update), 'accepted')
       assert.equal(await p.submit(update), 'duplicate')
+      for (const name of ['renamed.png', 'sample.jpg']) {
+        const other = join(outbox(), name)
+        await writeFile(other, 'fixture')
+        assert.equal(await p.submit({ ...update, file: other }), 'conflict')
+      }
       await writeFile(file, 'changed')
       assert.equal(await p.submit(update), 'conflict')
       await rm(file)
@@ -369,6 +389,43 @@ test('closing during upload preparation cancels the transfer and withholds the i
     }
   }))
 
+test('typing remembers updates during a send and an old stop cannot clear the next refresh callback', async () => {
+  const link = new Link({ owner: 'owner', bot: 'demo', token: 'fixture' })
+  const first = gate(),
+    second = gate()
+  let starts = 0
+  link.post = async (endpoint, data) => {
+    if (endpoint === 'getconfig') return { typing_ticket: 'fixture' }
+    if ((data as { status: number }).status === 1) {
+      starts++
+      if (starts === 1) await first.promise
+      else if (starts === 2) await second.promise
+    }
+    return {}
+  }
+  const stop = link.typing(signal, () => {})
+  let next: (() => Promise<void>) | undefined
+  try {
+    await until(() => starts === 1)
+    link.refreshTyping()
+    link.refreshTyping()
+    first.release()
+    await until(() => starts === 2)
+    const previous = stop()
+    next = link.typing(signal, () => {})
+    await until(() => starts === 3)
+    second.release()
+    await previous
+    link.refreshTyping()
+    await until(() => starts === 4)
+  } finally {
+    first.release()
+    second.release()
+    await stop()
+    await next?.()
+  }
+})
+
 test('typing refreshes after an update and only the last lease stops it', async () => {
   const link = new Link({ owner: 'owner', bot: 'sample', token: 'fixture' })
   const calls: number[] = []
@@ -393,6 +450,83 @@ test('typing refreshes after an update and only the last lease stops it', async 
 })
 
 if (process.platform !== 'win32') {
+  test('a progress listener failure is logged once even if the server reports it twice', () =>
+    fixture(async (r) => {
+      const listen = mock.method(Server.prototype, 'listen')
+      try {
+        await r.start()
+        const server = listen.mock.calls[0].this
+        assert.ok(server instanceof Server)
+        server.emit('error', Error('failed'))
+        server.emit('error', Error('failed'))
+        assert.equal(r.bridge.progress, undefined)
+        assert.equal(r.state.logs.filter((row) => row.en.includes('updates unavailable')).length, 1)
+      } finally {
+        listen.mock.restore()
+      }
+    }))
+
+  test('a disconnected file request cannot reserve a key, and a full turn rejects new keys before reading', () =>
+    fixture(async (r, link, sent) => {
+      const registry = new Progress()
+      const { turn, data } = register(r, link, registry)
+      turn.accepted('operation')
+      await mkdir(outbox(), { recursive: true })
+      const file = join(outbox(), 'slow.png')
+      await writeFile(file, 'fixture')
+      const handle = await open(file, 'r')
+      const prototype = Object.getPrototypeOf(handle)
+      await handle.close()
+      const entered = gate(),
+        resume = gate(),
+        done = gate()
+      const results: string[] = []
+      let disconnects = 0
+      const close = await listenProgress(r.dir, async (input, connection) => {
+        connection.addEventListener('abort', () => {
+          disconnects++
+        })
+        const status = await registry.submit(input, connection)
+        results.push(status)
+        if (results.length === 2) done.release()
+        return status
+      })
+      const socket = createConnection(join(r.dir, 'p.sock'))
+      const read = prototype.read
+      const slow = mock.method(prototype, 'read', async function (this: unknown, ...args: unknown[]) {
+        entered.release()
+        await resume.promise
+        return read.apply(this, args)
+      })
+      try {
+        socket.write(JSON.stringify({ ...data, file }) + '\n')
+        await entered.promise
+        socket.destroy()
+        await until(() => disconnects === 1)
+        // Leave a second request queued behind the slow read through the
+        // server deadline. Neither it nor the disconnected client may send.
+        assert.equal(await postProgress(r.dir, { ...data, event: 'slow' }), 'closed')
+        await until(() => disconnects === 2)
+        resume.release()
+        await done.promise
+        assert.deepEqual(results, ['closed', 'closed'])
+        assert.deepEqual(sent, [])
+        assert.equal(await registry.submit(data), 'accepted')
+        for (let i = 1; i < 64; i++)
+          assert.equal(await registry.submit({ ...data, event: 'step-' + i }), 'accepted')
+        assert.equal(await registry.submit({ ...data, file, event: 'excess' }), 'rejected')
+        assert.equal(slow.mock.callCount(), 1)
+        assert.equal(await registry.submit(data), 'duplicate')
+        assert.equal(await registry.submit({ ...data, text: 'other' }), 'conflict')
+      } finally {
+        slow.mock.restore()
+        resume.release()
+        registry.stop()
+        socket.destroy()
+        await close()
+      }
+    }))
+
   test('process exit cleans up the socket even without orderly deactivation', () =>
     fixture(async (r) => {
       await promisify(execFile)(
@@ -502,6 +636,10 @@ if (process.platform !== 'win32') {
         assert.equal(await run(args, data.sessionId), 'accepted')
         assert.equal(await run(args, undefined, 'orca_session_id:' + data.sessionId), 'duplicate')
         assert.equal(await run([...args.slice(0, -1), 'different'], data.sessionId), 'conflict')
+        assert.equal(
+          await run(['--progress=' + data.ref, '--event=next', '--text=- ready'], data.sessionId),
+          'accepted'
+        )
         await turn.close()
         assert.equal(await run(args, data.sessionId), 'closed')
       } finally {
@@ -509,7 +647,7 @@ if (process.platform !== 'win32') {
         await close()
       }
       assert.equal(await run(args, data.sessionId), 'closed')
-      assert.deepEqual(sent, ['original-alpha/checking'])
+      assert.deepEqual(sent, ['original-alpha/checking', 'original-alpha/- ready'])
     }))
 
   test('wait completion preempts queued updates before transcript read and final delivery waits for the one in flight', () =>
@@ -592,6 +730,8 @@ if (process.platform !== 'win32') {
         release.release()
         await until(() => !r.state.pending.length)
         assert.deepEqual(sent, ['original-alpha/ack', 'original-alpha/working', 'original-alpha/final'])
+        assert.equal(r.state.quotes['2'], 'working')
+        assert.equal(refreshes, 1)
         assert.equal(stops, 1)
         await r.stop()
         assert.ok(!(await readFile(join(r.dir, 'state.json'), 'utf8')).includes(ref))
@@ -601,15 +741,38 @@ if (process.platform !== 'win32') {
       }
     }))
 
+  test('the socket remains available until the last enabled bot turns updates off', () =>
+    fixture(async (r, link) => {
+      await r.start()
+      const registry = r.bridge.progress!
+      const a = register(r, link, registry),
+        b = register(r, link, registry, 'beta')
+      const disable = (id: string) =>
+        request(
+          r,
+          { action: 'configure', patch: { progressUpdates: { bots: { [id]: false } } } },
+          signal
+        )
+      await disable('alpha')
+      assert.equal(await postProgress(r.dir, a.data), 'closed')
+      assert.equal(await postProgress(r.dir, b.data), 'accepted')
+      await disable('beta')
+      assert.equal(r.bridge.progress, undefined)
+      await assert.rejects(lstat(join(r.dir, 'p.sock')), { code: 'ENOENT' })
+    }))
   test('live settings, drain, stop, expiry and logout revoke the socket and active references', async () => {
     for (const reason of ['configure', 'drain', 'stop', 'expire', 'logout'])
       await fixture(async (r, link) => {
-        r.state.config.progressUpdates.enabled = false
+        r.state.config.progressUpdates.bots = {}
         await r.start()
         const path = join(r.dir, 'p.sock')
         await assert.rejects(lstat(path), { code: 'ENOENT' })
         const configure = (enabled: boolean) =>
-          request(r, { action: 'configure', patch: { progressUpdates: { enabled } } }, signal)
+          request(
+            r,
+            { action: 'configure', patch: { progressUpdates: { bots: { alpha: enabled } } } },
+            signal
+          )
         await configure(true)
         const p = r.bridge.progress!
         const { data } = register(r, link, p)

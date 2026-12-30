@@ -39,7 +39,7 @@ async function removeStale(path: string) {
 
 export async function listenProgress(
   dir: string,
-  submit: (data: unknown) => Promise<ProgressStatus>,
+  submit: (data: unknown, signal: AbortSignal) => Promise<ProgressStatus>,
   failed?: () => void
 ) {
   const path = await endpoint(dir)
@@ -49,22 +49,34 @@ export async function listenProgress(
   const server = createServer((socket) => {
     if (!ready) return socket.destroy()
     clients.add(socket)
-    const timer = setTimeout(() => socket.destroy(), 3000)
-    socket.on('error', () => socket.destroy())
+    const connection = new AbortController()
+    const disconnect = () => {
+      connection.abort()
+      socket.destroy()
+    }
+    // Keep reading until the response so an early peer close cancels admission.
+    const timer = setTimeout(disconnect, 3000)
+    socket.on('error', disconnect)
+    socket.once('end', disconnect)
     socket.once('close', () => {
+      connection.abort()
       clearTimeout(timer)
       clients.delete(socket)
     })
     let raw = ''
+    let submitted = false
     socket.setEncoding('utf8')
     socket.on('data', (chunk) => {
+      if (submitted) return disconnect()
       raw += chunk
       if (Buffer.byteLength(raw) > limit) return socket.destroy()
       if (!raw.includes('\n')) return
-      socket.pause()
-      const respond = (status: ProgressStatus) => socket.end(JSON.stringify({ status }) + '\n')
+      submitted = true
+      const respond = (status: ProgressStatus) => {
+        if (!connection.signal.aborted) socket.end(JSON.stringify({ status }) + '\n')
+      }
       try {
-        void submit(JSON.parse(raw)).then(respond, () => respond('rejected'))
+        void submit(JSON.parse(raw), connection.signal).then(respond, () => respond('rejected'))
       } catch {
         respond('rejected')
       }
@@ -119,9 +131,11 @@ export async function postProgress(dir: string, request: object): Promise<Progre
       let reply = ''
       socket.on('data', (chunk) => {
         reply += chunk
-        if (reply.length > 128) return socket.destroy()
+        if (reply.length > 128) {
+          resolve('rejected')
+          return socket.destroy()
+        }
         if (!reply.includes('\n')) return
-        socket.destroy()
         try {
           const { status } = JSON.parse(reply)
           resolve(
@@ -131,6 +145,8 @@ export async function postProgress(dir: string, request: object): Promise<Progre
           )
         } catch {
           resolve('rejected')
+        } finally {
+          socket.destroy()
         }
       })
     })

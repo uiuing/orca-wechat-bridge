@@ -150,14 +150,12 @@ test('restart with an uncertain claim suppresses duplicates while unclaimed work
     enqueue(r.state, [message('old'), message('new')])
     assert.equal(r.state.pending.length, 0)
   }))
-test('read commands, failed inputs and empty mentions do not rotate, start typing or reset activity', () =>
+test('read commands, failed inputs and empty mentions leave the binding and activity unchanged', () =>
   fixture(async (r, l, sent) => {
     const b = r.state.bindings.Alpha
     b.last = 1
-    b.count = 2
     b.turns = 1
     b.checked = true
-    r.state.config.rotation.turns = 1
     let typing = 0,
       created = 0
     l.typing = () => {
@@ -186,14 +184,13 @@ test('read commands, failed inputs and empty mentions do not rotate, start typin
       await run(cmd)
     await assert.rejects(run('@Alpha  '), /empty-message/)
     assert.deepEqual([created, typing, b.last, b.checked], [0, 0, 1, true])
-    r.state.config.rotation.turns = 0
     r.bridge.client.ask = async () => {
       throw Error('turn-failed')
     }
     await assert.rejects(run('failed'), /turn-failed/)
     assert.deepEqual([b.last, b.checked, b.turns], [1, true, 1])
   }))
-test('use, new, settings, manual compact and all rotation policies', () =>
+test('only explicit new changes a binding across compaction, inactivity and repeated turns', () =>
   fixture(async (r, l, sent) => {
     const run = (text: string) => r.bridge.handle(l, message(text), signal)
     let serial = 0
@@ -230,19 +227,13 @@ test('use, new, settings, manual compact and all rotation policies', () =>
     await run('normal')
     await run('normal again')
     assert.equal(serial, 1)
-    const policy = r.state.config.rotation
-    policy.turns = 2
-    await run('count')
-    policy.turns = 0
-    policy.idleMinutes = 1
     r.state.bindings.Beta.last = 1
-    await run('idle')
-    policy.idleMinutes = 0
-    policy.daily = true
-    r.state.bindings.Beta.last = 1
-    await run('daily')
-    assert.equal(serial, 4)
-    assert.equal(r.state.bindings.Beta.count, 1)
+    await run('next day')
+    await run('/continue')
+    assert.equal(serial, 1)
+    assert.equal(r.state.bindings.Beta.id, 'chat1')
+    await run('/new')
+    assert.equal(r.state.bindings.Beta.id, 'chat2')
   }))
 test('silent compaction retries transient failures and incomplete turns without busy-looping', () =>
   fixture(async (r, l, sent) => {
@@ -405,7 +396,7 @@ test('stopping an unclaimed queued message does not wait on a panel edit or cons
       await loop
     }
   }))
-test('fresh installs pass exact user text and can opt in to channel style', () =>
+test('Markdown formatting never changes the message sent to the bot', () =>
   fixture(async (r, l) => {
     const received: string[] = []
     r.bridge.client.ask = async (_id, text) => {
@@ -415,9 +406,9 @@ test('fresh installs pass exact user text and can opt in to channel style', () =
     await r.bridge.handle(l, message('--now'), signal)
     assert.deepEqual(received, ['--now'])
     assert.equal(r.bridge.clock.timers.size, 0)
-    r.state.config.wechatPrompt.enabled = true
+    r.state.config.formatOutboundMarkdown = false
     await r.bridge.handle(l, message('hello'), signal)
-    assert.match(received[1], /^\[WeChat\]/)
+    assert.equal(received[1], 'hello')
   }))
 
 test('restart cannot redirect a queued message to a newly selected bot', () =>

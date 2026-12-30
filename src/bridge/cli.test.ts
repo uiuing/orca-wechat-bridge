@@ -9,6 +9,30 @@ import { pathToFileURL } from 'node:url'
 import { initial } from './config.ts'
 import { store } from './files.ts'
 
+test('malformed standalone arguments give usage on stderr and progress flags always use JSON', async () => {
+  for (const args of [
+    ['--unknown'],
+    ['--text'],
+    ['--progress=invalid', '--unknown'],
+    ['--event=ack', '--text']
+  ]) {
+    const failure = await promisify(execFile)(
+      process.execPath,
+      ['bin/orca-wechat-bridge.mjs', ...args],
+      { timeout: 5000 }
+    ).catch((e) => e)
+    if (args.length === 1) {
+      assert.equal(failure.code, 2)
+      assert.equal(failure.stdout, '')
+      assert.match(failure.stderr, /--help/)
+    } else {
+      assert.equal(failure.code, 1)
+      assert.deepEqual(JSON.parse(failure.stdout), { status: 'rejected' })
+      assert.equal(failure.stderr, '')
+    }
+  }
+})
+
 test('standalone CLI delivers only to the paired owner and rejects unsafe files or expired credentials', async () => {
   const home = await mkdtemp(join(tmpdir(), 'wx-cli-'))
   try {

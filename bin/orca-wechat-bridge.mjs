@@ -24,7 +24,16 @@ function parse() {
       }
     })
   } catch {
-    report('rejected')
+    if (process.argv.slice(2).some((arg) => /^--(?:progress|event)(?:=|$)/.test(arg))) {
+      report('rejected')
+    } else {
+      console.error(
+        language(process.env.LANG ?? 'en') === 'zh'
+          ? '参数有误，请用 --help 查看用法。'
+          : 'Invalid arguments. See --help for usage.'
+      )
+      process.exitCode = 2
+    }
   }
 }
 const args = parse()

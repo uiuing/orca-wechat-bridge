@@ -17,7 +17,7 @@ import { enqueue, Runtime } from './runtime.ts'
 import { route, Queue } from './routing.ts'
 import { fresh, idleDefaults, deadline, due, IdleTimers } from './idle.ts'
 import { safeFile, privateDir, store } from './files.ts'
-import { defaults, prompt, incoming, outbound } from './format.ts'
+import { incoming, outbound } from './format.ts'
 import { request } from '../worker.ts'
 import { Link, type Incoming } from '../ilink/client.ts'
 const bots = ['Demo', 'Demo Bot'].map((name, i) => ({
@@ -90,15 +90,16 @@ test('per-bot serialization survives failures and allows other bots', async () =
 })
 test('strict 250k AND >60 minutes; no pure time fallback or repeat', () => {
   const b = fresh('a', 'test')
-  const policy = { ...idleDefaults, enabled: true }
-  assert.equal(initial().config.wechatPrompt.enabled, false)
+  const policy = idleDefaults
+  const disabled = { ...policy, enabled: false }
+  assert.equal(initial().config.allowHome, false)
   assert.equal(initial().config.formatOutboundMarkdown, true)
-  assert.deepEqual(idleDefaults, { enabled: false, minContextTokens: 250000, idleMinutes: 60 })
+  assert.deepEqual(idleDefaults, { enabled: true, minContextTokens: 250000, idleMinutes: 60 })
   assert.equal(deadline(b, policy), Infinity)
   b.turns = 1
   b.usage = { tokens: 300000, estimated: false }
-  assert.equal(deadline(b, idleDefaults), Infinity)
-  assert.equal(due(b, idleDefaults, b.last + 7200000), false)
+  assert.equal(deadline(b, disabled), Infinity)
+  assert.equal(due(b, disabled, b.last + 7200000), false)
   assert.equal(deadline(b, policy), b.last + 3600001)
   for (const tokens of [null, 1, 250000, 250001]) {
     b.usage = tokens ? { tokens, estimated: false } : null
@@ -125,12 +126,7 @@ test('timer cancellation prevents a delayed operation', async () => {
   assert.equal(calls, 0)
   assert.equal(clock.timers.size, 0)
 })
-test('prompt rotates on change, off is transparent, code and URLs survive', () => {
-  const a = prompt('hello', defaults.zh, '', true, 'zh')
-  assert.ok(a.text.includes('短段'))
-  assert.ok(prompt('x', defaults.zh, a.hash, true, 'zh').text.length < 50)
-  assert.equal(prompt('x', 'custom', a.hash, false, 'en').text, 'x')
-  assert.ok(prompt('x', 'custom', a.hash, true, 'en').text.includes('custom'))
+test('outbound formatting preserves code and URLs', () => {
   const url = 'https://example.org/a_b?x=1&y=2'
   const raw =
     '## **结果**\n|Name|Cost|\n|---|---:|\n|A|1.25|\n' +
@@ -295,17 +291,22 @@ test('upgrade fills nested defaults, trims aliases and preserves saved choices',
     await store(dir, 'state', {
       config: {
         botAliases: { ' fast ': ' Demo Bot ' },
-        wechatPrompt: { template: 'Hello' },
-        rotation: { daily: true },
-        idleCompaction: { idleMinutes: 120 }
-      }
+        wechatPrompt: { enabled: true, template: 'Legacy' },
+        rotation: { daily: true, turns: 1, idleMinutes: 1 },
+        progressUpdates: { enabled: true, bots: { alpha: true, beta: false } },
+        idleCompaction: { enabled: false, idleMinutes: 120 }
+      },
+      bindings: { alpha: { ...fresh('a', 'Example'), promptHash: 'old', count: 8, turns: 2 } }
     })
     const r = new Runtime(dir)
     await r.init()
     const cfg = r.state.config
     assert.deepEqual(cfg.idleCompaction, { enabled: false, idleMinutes: 120, minContextTokens: 250000 })
-    assert.deepEqual(cfg.wechatPrompt, { enabled: false, template: 'Hello' })
-    assert.deepEqual(cfg.rotation, { daily: true, idleMinutes: 0, turns: 0 })
+    assert.ok(!('wechatPrompt' in cfg) && !('rotation' in cfg))
+    assert.deepEqual(cfg.progressUpdates, { bots: { alpha: true, beta: false } })
+    assert.equal(r.state.bindings.alpha.turns, 2)
+    assert.ok(!('promptHash' in r.state.bindings.alpha) && !('count' in r.state.bindings.alpha))
+    assert.doesNotMatch(JSON.stringify(r.snapshot()), /Legacy|promptHash|rotation/)
     assert.deepEqual(cfg.botAliases, { fast: 'Demo Bot' })
     assert.equal(cfg.formatOutboundMarkdown, true)
     assert.throws(
@@ -313,11 +314,20 @@ test('upgrade fills nested defaults, trims aliases and preserves saved choices',
       /duplicate-alias/
     )
     cfg.idleCompaction.enabled = true
-    cfg.wechatPrompt.enabled = true
     await r.save()
     const restored = new Runtime(dir)
     await restored.init()
     assert.deepEqual(restored.state.config, cfg)
+    assert.doesNotMatch(
+      await readFile(join(dir, 'state.json'), 'utf8'),
+      /wechatPrompt|promptHash|rotation/
+    )
+    await store(dir, 'state', {
+      config: { progressUpdates: { enabled: true }, idleCompaction: { idleMinutes: 90 } }
+    })
+    await restored.init()
+    assert.deepEqual(restored.state.config.progressUpdates, { bots: {} })
+    assert.deepEqual(restored.state.config.idleCompaction, { ...idleDefaults, idleMinutes: 90 })
   }))
 test('busy messages distinguish compaction and model changes; empty file reports bounds', () => {
   assert.doesNotMatch(describe(Error('busy'))[1], /compaction/i)

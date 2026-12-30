@@ -20,6 +20,7 @@ summary{cursor:pointer} details[open] summary{margin-bottom:10px}
 .flex,.row,.buttons{display:flex;align-items:center;gap:8px;justify-content:space-between}
 .row{min-height:40px} .buttons{justify-content:flex-start;flex-wrap:wrap;margin-top:9px;gap:6px}
 button,input,textarea,select{border:0;border-radius:8px;font:inherit;min-width:0;color:inherit;background:var(--fill);padding:6px 9px;max-width:100%}
+input[type=checkbox]:disabled{opacity:.45;cursor:default}
 button{font-weight:510;cursor:pointer;transition:background .15s} button:hover{background:var(--line)}button:disabled{opacity:.44;cursor:default}
 button.main{background:var(--action);color:var(--orca-primary-foreground,var(--bg))}button.main:hover{opacity:.84}
 #language{width:auto;margin-right:auto;font-size:11px;background:transparent;color:var(--secondary)}
@@ -52,7 +53,7 @@ input:checked{background:#22a561}input:checked::before{transform:translateX(13px
  <p id="detail">扫码绑定自己的微信号，仅接收你的消息。</p>
  <div id="pair" hidden><img id="qr" alt="微信登录二维码" hidden><p id="pairHint"></p>
  <form id="verify" hidden><input id="code" aria-label="配对码" inputmode="numeric" autocomplete="off" placeholder="微信配对码" required><button class="main">提交</button></form></div>
- <div class="buttons"><button class="main" id="login">扫码连接</button><button class="main" id="start" hidden>启动</button><button id="drain" hidden>排空后停止</button><button id="stop" hidden>停止</button><button class="danger link" id="logout" hidden>解绑微信</button></div>
+ <div class="buttons"><button class="main" id="login">扫码连接</button><button class="main" id="start" hidden>启动</button><button id="drain" hidden>完成当前回复后停止</button><button id="stop" hidden>停止</button><button class="danger link" id="logout" hidden>解绑微信</button></div>
 </header>
 <section>
  <div class="flex"><h2>机器人与对话</h2><button class="link" id="refresh">刷新</button></div>
@@ -60,42 +61,29 @@ input:checked{background:#22a561}input:checked::before{transform:translateX(13px
  <div class="row"><small id="defaultHint"></small><button class="link" id="makeDefault">设为默认</button></div>
  <label class="row">微信对话<select id="chat"><option>未绑定</option></select></label>
  <div class="buttons"><button class="main" id="bind">绑定所选</button><button id="create">新建对话</button><button class="link" id="unbind">解除绑定</button></div>
- <label class="row"><small>允许主动选择主聊天</small><input id="home" type="checkbox"></label>
- <label class="row">本轮进度<select id="botProgress"><option value="default">跟随默认</option><option value="on">开启</option><option value="off">关闭</option></select></label>
  <p id="target"></p>
  <label class="row">Agent<select id="agent"></select></label>
  <label class="row">模型<select id="model"></select></label>
  <label class="row">推理强度<select id="effort"></select></label>
  <label class="row">Fast 模式<select id="fast"></select></label>
- <p id="engineHint">Fast 仅影响绑定对话。其他选项修改机器人默认值，切换引擎后请新建对话。</p>
+ <p id="engineHint">Agent、模型和推理强度会修改该机器人在 Orca 的全局默认设置，桌面端同步生效。切换 Agent 后请新建对话。Fast 模式仅影响当前绑定对话。</p>
+ <label class="row">允许中途进度推送<input type="checkbox" id="botProgress" disabled></label>
+ <small>仅提供本轮中途回传通道，需配合本插件技能使用，不改变机器人回复风格。</small>
+</section>
+<section>
+ <label class="row"><h2>整理 Markdown 排版</h2><input id="format" type="checkbox" checked></label>
+ <small>微信不渲染 Markdown，发前自动整理为纯文本，不修改机器人提示词。</small>
 </section>
 <details><summary>快捷别名</summary><p>每行一组，格式为「别名 = 机器人全名」。</p><textarea id="aliases" rows="3" aria-label="快捷别名"></textarea><button data-save="aliases">保存别名</button></details>
-<section>
- <label class="row"><h2>闲置自动压缩</h2><input type="checkbox" id="idle"></label>
- <small id="idleOff">默认关闭，开启后仅在后台静默执行。</small>
- <div id="timing" hidden>
+<details><summary>高级设置</summary>
+ <label class="row">闲置自动压缩<input type="checkbox" id="idle" checked></label>
+ <div id="timing">
  <label class="row">闲置时间<select id="minutes"><option value="30">30 分钟</option><option value="60" selected>1 小时</option><option value="120">2 小时</option><option value="240">4 小时</option><option value="360">6 小时</option><option value="720">12 小时</option><option value="1440">24 小时</option><option value="0">自定义</option></select></label>
  <label class="row" id="customRow" hidden>分钟<input type="number" id="custom" min="1" max="30000" value="60"></label>
  <label class="row">上下文超过<span class="unit"><input type="number" id="tokens" min="1" max="100000" step="1" value="250"><b>k</b></span></label>
- <small>两项都超过才压缩。读不到当前用量时跳过。</small>
  </div>
-</section>
-<section>
- <label class="row"><h2>默认允许本轮进度</h2><input type="checkbox" id="progress"></label>
- <small>可按机器人单独设置。仅限已授权的微信对话。</small>
-</section>
-<section>
- <label class="row"><h2>微信回复风格</h2><input type="checkbox" id="prompt"></label>
- <small id="promptOff">默认关闭，不添加风格提示。</small>
- <details style="border:0;padding:3px 0 10px"><summary style="font-size:12px;font-weight:400;color:var(--action)">编辑提示词</summary>
- <textarea id="template" rows="8" maxlength="3000" aria-label="微信提示词"></textarea>
- <div class="buttons"><button data-save="template">保存提示词</button><button class="link" id="reset">恢复默认</button></div></details>
- <label class="row">整理 Markdown 排版<input id="format" type="checkbox" checked></label>
-</section>
-<details><summary>自动新建对话</summary><p>默认一直使用同一对话。填 0 表示关闭，下次收到消息时检查。</p>
- <label class="row">闲置分钟<input id="rotateIdle" type="number" min="0" max="30000" value="0"></label>
- <label class="row">累计轮数<input id="rotateTurns" type="number" min="0" max="30000" value="0"></label>
- <label class="row">跨日重置<input id="daily" type="checkbox"></label>
+ <small>同时超过闲置时长与上下文阈值且会话空闲时在后台静默压缩；用量未知时跳过。若已有原生压缩使上下文低于阈值，会自动跳过。</small>
+ <label class="row">允许绑定主聊天（Home）<input id="home" type="checkbox"></label>
 </details>
 <section><h2>最近活动</h2><ol id="logs"></ol><p id="empty">还没有收发记录。</p></section>
 <script src="panel.js"></script>

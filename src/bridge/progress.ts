@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto'
+import { basename } from 'node:path'
 import type { Host } from './bridge.ts'
 import { progressEnabled, type State } from './config.ts'
 import { safeFile } from './files.ts'
@@ -39,7 +40,7 @@ export class Progress {
     {
       jobId: string
       active: () => boolean
-      submit: (request: Update) => Promise<ProgressStatus>
+      submit: (request: Update, disconnect?: AbortSignal) => Promise<ProgressStatus>
       close: () => Promise<void>
     }
   >()
@@ -47,14 +48,14 @@ export class Progress {
   private validation = new Queue()
   private stopped = false
 
-  async submit(data: unknown): Promise<ProgressStatus> {
+  async submit(data: unknown, disconnect?: AbortSignal): Promise<ProgressStatus> {
     if (!valid(data)) return 'rejected'
     const turn = this.turns.get(data.ref)
     if (!turn?.active()) {
       void turn?.close()
       return 'closed'
     }
-    return turn.submit(data)
+    return turn.submit(data, disconnect)
   }
   recheck() {
     for (const turn of this.turns.values()) if (!turn.active()) void turn.close()
@@ -96,20 +97,24 @@ export class Progress {
     const expires = Date.now() + 2 * 60 * 60 * 1000
     const abort = new AbortController()
     let closed = false
+    // A successful send may finish during the final reply grace period.
+    // Quote caching can outlive admission, but never the original pairing.
+    const samePairing = () =>
+      host.state === state &&
+      state.credentials === pairing &&
+      link.credentials === pairing &&
+      pairing.owner === owner &&
+      pairing.bot === bot &&
+      pairing.token === token
     const active = () =>
       !closed &&
       !this.stopped &&
       !abort.signal.aborted &&
       !signal.aborted &&
       Date.now() < expires &&
-      host.state === state &&
+      samePairing() &&
       state.enabled &&
       !state.expired &&
-      state.credentials === pairing &&
-      link.credentials === pairing &&
-      pairing.owner === owner &&
-      pairing.bot === bot &&
-      pairing.token === token &&
       state.bindings[botId] === binding &&
       binding.id === sessionId &&
       (!binding.home || state.config.allowHome) &&
@@ -138,7 +143,7 @@ export class Progress {
             text,
             abort.signal,
             (id, part) => {
-              if (active()) remember(id, part)
+              if (!abort.signal.aborted && !signal.aborted && samePairing()) remember(id, part)
             },
             context
           )
@@ -173,23 +178,24 @@ export class Progress {
         pump()
       })
     }
-    const submit = async (request: Update): Promise<ProgressStatus> => {
+    const submit = async (request: Update, disconnect?: AbortSignal): Promise<ProgressStatus> => {
       if (request.sessionId !== sessionId) return 'rejected'
       // Serialize file admission, never delivery, so concurrent senders cannot
       // race the reservation or queue unbounded file buffers.
       return this.validation.run(ref, async (): Promise<ProgressStatus> => {
-        if (!active()) return 'closed'
+        if (disconnect?.aborted || !active()) return 'closed'
         const { file, event } = request
+        const prior = events.get(event)
+        if (!prior && events.size >= 64) return 'rejected'
         const text = request.text?.trim() ?? ''
         const bytes = file ? await safeFile(file, dir).catch(() => null) : undefined
-        if (!active()) return 'closed'
+        if (disconnect?.aborted || !active()) return 'closed'
         if (bytes === null) return 'rejected'
-        const hash = createHash('sha256').update(JSON.stringify([text, !!file]))
+        const hash = createHash('sha256').update(JSON.stringify([text, file ? basename(file) : '']))
         if (bytes) hash.update(bytes)
         const digest = hash.digest('hex')
-        const prior = events.get(event)
         if (prior) return prior.digest === digest ? 'duplicate' : 'conflict'
-        if (events.size >= 64 || bytesHeld + (bytes?.length ?? 0) > LIMIT) return 'rejected'
+        if (bytesHeld + (bytes?.length ?? 0) > LIMIT) return 'rejected'
         const entry: Event = { digest, state: 'accepted' }
         events.set(event, entry)
         bytesHeld += bytes?.length ?? 0

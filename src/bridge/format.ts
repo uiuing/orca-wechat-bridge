@@ -1,29 +1,5 @@
-import { createHash } from 'node:crypto'
-import { outbox } from './files.ts'
 import type { Incoming, Part } from '../ilink/client.ts'
 
-export const defaults = {
-  zh: '本轮在微信回复。像给熟悉的同事发消息，先说结论或下一步，用短段和自然的语气。简单的事一两句即可，复杂问题按需展开，保留关键事实、数字、条件与不确定性。比较时按项分行，少用标题、星号和表格。代码保持原样，链接直接写完整网址。用户要收附件时，将可分享文件放入 {{outbox}}，另起一行写 [WECHAT_FILE:文件绝对路径]。',
-  en: 'Reply on WeChat for this turn. Lead with the answer or next step. Use a conversational tone and short paragraphs. A line or two often suffices. Give detail when useful, preserving facts, figures, constraints and uncertainty. Compare items on separate lines. Use plain text, intact code and full URLs. For requested attachments, place shareable files in {{outbox}} and write [WECHAT_FILE:absolute path] on its own line.'
-}
-export function prompt(
-  text: string,
-  template: string,
-  previous: string,
-  enabled: boolean,
-  lang: 'en' | 'zh'
-) {
-  if (!enabled) return { text, hash: '' }
-  const content = template.replaceAll('{{outbox}}', () => outbox())
-  const hash = createHash('sha256').update(content).digest('hex')
-  const header =
-    previous === hash
-      ? lang === 'zh'
-        ? '[微信 · 本轮沿用微信回复风格]'
-        : '[WeChat · use the same mobile style this turn]'
-      : '[WeChat]\n' + content
-  return { text: header + '\n\n' + text, hash }
-}
 function protect(text: string, fn: (value: string) => string) {
   return text
     .split(/(`+[^`\n]*`+)/g)

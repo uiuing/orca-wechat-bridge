@@ -287,23 +287,32 @@ export class Link {
         live,
         5000
       )
-      if (!typing_ticket) return
+      if (!typing_ticket || live.aborted) return
       const send = (status: number, s: AbortSignal) =>
         this.post('sendtyping', { ilink_user_id, typing_ticket, status }, s, 4000)
+      let dirty = false
+      let wake: AbortController | undefined
+      const refresh = () => {
+        dirty = true
+        wake?.abort()
+      }
+      this.refresh = refresh
       try {
         while (!live.aborted) {
+          dirty = false
           await send(1, live)
-          const wake = new AbortController()
-          this.refresh = () => wake.abort()
+          if (dirty || live.aborted) continue
+          wake = new AbortController()
           try {
             await delay(10000, undefined, { signal: AbortSignal.any([live, wake.signal]) })
           } catch (e) {
             if (!wake.signal.aborted) throw e
           } finally {
-            this.refresh = undefined
+            wake = undefined
           }
         }
       } finally {
+        if (this.refresh === refresh) this.refresh = undefined
         await send(2, AbortSignal.timeout(1400)).catch(() => {})
       }
     })().catch((e) => {

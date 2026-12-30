@@ -25,15 +25,15 @@ async function dispatch(r: Runtime, input: Record<string, unknown>, s: AbortSign
   if (action === 'view') return r.snapshot()
   if (action === 'configure') {
     const patch = input.patch as Partial<Config>
+    const object = (value: unknown) => !!value && typeof value === 'object' && !Array.isArray(value)
+    if (!object(patch)) throw Error('invalid')
+    const progress = patch.progressUpdates
+    if (progress !== undefined && (!object(progress) || !object(progress.bots))) throw Error('invalid')
     const next = config({
       ...state.config,
       ...patch,
-      progressUpdates:
-        patch.progressUpdates === undefined
-          ? state.config.progressUpdates
-          : { ...state.config.progressUpdates, ...patch.progressUpdates }
+      progressUpdates: { bots: { ...state.config.progressUpdates.bots, ...progress?.bots } }
     })
-    if (patch.wechatPrompt) for (const b of Object.values(state.bindings)) b.promptHash = ''
     if (!next.allowHome)
       for (const [key, b] of Object.entries(state.bindings))
         if (b.home) {

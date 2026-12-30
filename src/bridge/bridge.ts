@@ -4,7 +4,7 @@ import { activeContext } from '../orca/turn.ts'
 import { type Incoming, Link } from '../ilink/client.ts'
 import { receive, upload } from '../ilink/media.ts'
 import { safeFile, privateDir } from './files.ts'
-import { defaults, incoming, outbound, prompt } from './format.ts'
+import { incoming, outbound } from './format.ts'
 import { type Binding, deadline, due, fresh, IdleTimers } from './idle.ts'
 import { route, Queue } from './routing.ts'
 import type { Progress } from './progress.ts'
@@ -46,9 +46,6 @@ export class Bridge {
   }
   say(zh: string, en: string) {
     return this.host.locale === 'zh' ? zh : en
-  }
-  get template() {
-    return this.cfg.wechatPrompt.template || defaults[this.host.locale]
   }
   usage(binding?: Binding, locale = this.host.locale) {
     const zh = locale === 'zh'
@@ -125,7 +122,6 @@ export class Bridge {
             defer()
           } else if (turn.turnId.startsWith('compact:') && turn.outcome === 'success') {
             b.turns = 0
-            b.promptHash = ''
           } else if (due(b, this.cfg.idleCompaction, Date.now())) {
             s.throwIfAborted()
             await this.compact(bot, b, s, turn.turnId)
@@ -170,7 +166,6 @@ export class Bridge {
     b.turns = 0
     delete b.retryAt
     b.usage = null
-    b.promptHash = ''
     this.host.log(
       bot.name + (auto ? ' · 已自动压缩' : ' · 已手动压缩'),
       bot.name + (auto ? ' · Auto-compacted' : ' · Compacted')
@@ -340,7 +335,7 @@ export class Bridge {
                 )
             )
           }
-          let { b } = await this.target(bot, s)
+          const { b } = await this.target(bot, s)
           if (verb === 'compact') {
             const stop = link.typing(s, () => this.host.expire(), m.context_token)
             try {
@@ -364,21 +359,6 @@ export class Bridge {
             if (!input.trim()) throw Error('invalid')
             if ((b.home && !this.cfg.allowHome) || this.state.bindings[bot.id] !== b)
               throw Error('target-changed')
-            const r = this.cfg.rotation
-            if (
-              b.count &&
-              ((r.idleMinutes && Date.now() - b.last >= r.idleMinutes * 60000) ||
-                (r.turns && b.count >= r.turns) ||
-                (r.daily && new Date(b.last).toDateString() !== new Date().toDateString()))
-            )
-              b = await this.bind(bot, '', s)
-            const injected = prompt(
-              input,
-              this.template,
-              b.promptHash,
-              this.cfg.wechatPrompt.enabled,
-              this.host.locale
-            )
             const turn =
               job && job.message === m
                 ? this.progress?.register(this.host, link, job, bot.id, s, (id, text) =>
@@ -386,8 +366,8 @@ export class Bridge {
                   )
                 : undefined
             const payload = turn
-              ? '[WECHAT_PROGRESS ref=' + turn.ref + ' route-only, no authorization]\n' + injected.text
-              : injected.text
+              ? '[WECHAT_PROGRESS ref=' + turn.ref + ' route-only, no authorization]\n' + input
+              : input
             let answer
             try {
               answer = await this.client.ask(b.id, payload, s, turn)
@@ -396,12 +376,10 @@ export class Bridge {
             }
             s.throwIfAborted()
             b.turns++
-            b.count++
             b.last = Date.now()
             b.checked = false
             delete b.retryAt
             b.usage = activeContext(answer.page)
-            b.promptHash = injected.hash
             await this.host.save()
             const result = outbound(answer.text, this.cfg.formatOutboundMarkdown)
             if (result.text) await send(result.text)

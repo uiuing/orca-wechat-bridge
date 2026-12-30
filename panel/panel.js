@@ -2,18 +2,14 @@
 const $ = (id) => document.getElementById(id)
 const labels = {
   微信: 'WeChat',
-  '默认关闭，开启后仅在后台静默执行。': 'Off by default. Runs silently in the background when enabled.',
-  本轮进度: 'Turn updates',
-  跟随默认: 'Use default',
-  开启: 'On',
-  关闭: 'Off',
-  默认允许本轮进度: 'Allow turn updates by default',
-  '可按机器人单独设置。仅限已授权的微信对话。': 'Override per bot. Only for authorized WeChat chats.',
-  '默认关闭，不添加风格提示。': 'Off by default. Messages are sent without a style prompt.',
+  允许中途进度推送: 'Allow turn progress updates',
+  '仅提供本轮中途回传通道，需配合本插件技能使用，不改变机器人回复风格。':
+    "Enables per-turn progress updates for bots using this plugin's skill without changing reply style.",
+  高级设置: 'Advanced',
   '跟随 Orca': 'Use Orca language',
   扫码连接: 'Connect',
   启动: 'Start',
-  排空后停止: 'Drain & stop',
+  完成当前回复后停止: 'Finish current & stop',
   停止: 'Stop',
   解绑微信: 'Unlink',
   提交: 'Submit',
@@ -25,12 +21,12 @@ const labels = {
   绑定所选: 'Bind',
   新建对话: 'New chat',
   解除绑定: 'Unbind',
-  允许主动选择主聊天: 'Allow explicit Home selection',
+  '允许绑定主聊天（Home）': 'Allow binding Home chat',
   模型: 'Model',
   推理强度: 'Effort',
   'Fast 模式': 'Fast mode',
-  'Fast 仅影响绑定对话。其他选项修改机器人默认值，切换引擎后请新建对话。':
-    'Fast applies only to the bound chat. Other settings change bot defaults. Start a new chat after switching agents.',
+  'Agent、模型和推理强度会修改该机器人在 Orca 的全局默认设置，桌面端同步生效。切换 Agent 后请新建对话。Fast 模式仅影响当前绑定对话。':
+    'Agent, model and effort change this bot’s global Orca defaults, including on desktop. Start a new chat after switching agents. Fast mode applies only to the bound chat.',
   快捷别名: 'Aliases',
   '每行一组，格式为「别名 = 机器人全名」。': 'One per line, in the form “alias = full bot name”.',
   保存别名: 'Save aliases',
@@ -38,19 +34,11 @@ const labels = {
   闲置时间: 'Idle for',
   分钟: 'Minutes',
   上下文超过: 'Context above',
-  '两项都超过才压缩。读不到当前用量时跳过。':
-    'Both limits must be exceeded. Skipped if context is unavailable.',
-  微信回复风格: 'WeChat style',
-  编辑提示词: 'Edit prompt',
-  保存提示词: 'Save prompt',
-  恢复默认: 'Restore default',
+  '同时超过闲置时长与上下文阈值且会话空闲时在后台静默压缩；用量未知时跳过。若已有原生压缩使上下文低于阈值，会自动跳过。':
+    'Silently compacts in the background when idle and above both limits; skipped if context is unavailable or already compacted below the limit.',
   '整理 Markdown 排版': 'Simplify Markdown',
-  自动新建对话: 'Chat rotation',
-  '默认一直使用同一对话。填 0 表示关闭，下次收到消息时检查。':
-    'Keep one chat by default. Zero disables a limit. Checked on the next message.',
-  闲置分钟: 'Idle minutes',
-  累计轮数: 'Turns',
-  跨日重置: 'New day',
+  '微信不渲染 Markdown，发前自动整理为纯文本，不修改机器人提示词。':
+    'Converts Markdown to readable plain text for WeChat without altering bot prompts.',
   最近活动: 'Activity',
   '还没有收发记录。': 'No activity yet.',
   '30 分钟': '30 minutes',
@@ -83,7 +71,6 @@ function translate() {
   $('code').placeholder = t('微信配对码', 'Pairing code')
   for (const [id, zh, en] of [
     ['aliases', '快捷别名', 'Aliases'],
-    ['template', '微信提示词', 'WeChat prompt'],
     ['code', '配对码', 'Pairing code']
   ])
     $(id).setAttribute('aria-label', t(zh, en))
@@ -130,12 +117,18 @@ function buttons() {
   $('unbind').disabled = !view?.bindings[$('bot').value]
   $('makeDefault').hidden = view?.config.defaultBot === $('bot').value
 }
+let savingProgress
+function drawProgress() {
+  const id = $('bot').value
+  const toggle = $('botProgress')
+  toggle.disabled = !id || !!savingProgress
+  toggle.checked =
+    savingProgress?.id === id ? savingProgress.checked : view.config.progressUpdates.bots[id] === true
+}
 function drawDetail() {
   const id = $('bot').value,
     b = view.bindings[id]
-  const overrides = view.config.progressUpdates.bots
-  $('botProgress').disabled = !id
-  $('botProgress').value = Object.hasOwn(overrides, id) ? (overrides[id] ? 'on' : 'off') : 'default'
+  drawProgress()
   const main = bots.find((bot) => bot.id === view.config.defaultBot)
   $('defaultHint').textContent = t('默认 · ', 'Default · ') + (main?.name || t('尚未设置', 'None'))
   const options = (detail?.chats ?? []).filter((c) => !c.home || view.config.allowHome)
@@ -190,7 +183,6 @@ function render(next, init = false) {
   if (localeChanged) drawBots($('bot').value)
   const c = view.config,
     i = c.idleCompaction,
-    r = c.rotation,
     mode = view.mode
   $('language').value = c.language
   $('status').dataset.on = String(mode === 'online')
@@ -233,24 +225,16 @@ function render(next, init = false) {
   $('home').checked = c.allowHome
   $('idle').checked = i.enabled
   $('timing').hidden = !i.enabled
-  $('idleOff').hidden = i.enabled
-  $('promptOff').hidden = c.wechatPrompt.enabled
   if (!dirty.has('custom')) showMinutes(i.idleMinutes)
   for (const [key, val] of Object.entries({
     tokens: i.minContextTokens / 1000,
     custom: i.idleMinutes,
-    rotateIdle: r.idleMinutes,
-    rotateTurns: r.turns,
-    template: view.template,
     aliases: Object.entries(c.botAliases)
       .map(([a, name]) => a + ' = ' + name)
       .join('\n')
   })) {
     if (!dirty.has(key) && document.activeElement !== $(key)) $(key).value = val
   }
-  $('daily').checked = r.daily
-  $('progress').checked = c.progressUpdates.enabled
-  $('prompt').checked = c.wechatPrompt.enabled
   $('format').checked = c.formatOutboundMarkdown
   $('logs').replaceChildren(
     ...view.logs.map((row) => {
@@ -357,58 +341,40 @@ $('language').onchange = guard(async () => {
   await save({ language: $('language').value })
 })
 $('home').onchange = guard(() => save({ allowHome: $('home').checked }))
-for (const id of ['progress', 'botProgress']) {
-  $(id).onchange = guard(async () => {
-    const bot = $('bot').value
-    const { enabled, bots } = view.config.progressUpdates
-    const next = { enabled, bots: { ...bots } }
-    if (id === 'progress') next.enabled = $('progress').checked
-    else if (!bot) return
-    else if ($('botProgress').value === 'default') delete next.bots[bot]
-    else next.bots[bot] = $('botProgress').value === 'on'
-    try {
-      await save({ progressUpdates: next })
-    } finally {
-      $('progress').checked = view.config.progressUpdates.enabled
-      drawDetail()
-    }
-  })
-}
-$('prompt').onchange = guard(() =>
-  save({ wechatPrompt: { ...view.config.wechatPrompt, enabled: $('prompt').checked } })
-)
+$('botProgress').onchange = guard(async () => {
+  const id = $('bot').value
+  if (!id || savingProgress) return
+  const checked = $('botProgress').checked
+  savingProgress = { id, checked }
+  drawProgress()
+  try {
+    await save({ progressUpdates: { bots: { [id]: checked } } })
+  } finally {
+    savingProgress = undefined
+    drawProgress()
+  }
+})
 $('format').onchange = guard(() => save({ formatOutboundMarkdown: $('format').checked }))
-for (const id of ['aliases', 'template']) $(id).oninput = () => dirty.add(id)
+$('aliases').oninput = () => dirty.add('aliases')
 for (const button of document.querySelectorAll('[data-save]'))
   button.onclick = guard(async () => {
     const id = button.dataset.save
     const submitted = $(id).value
-    if (id === 'template')
-      await save({ wechatPrompt: { ...view.config.wechatPrompt, template: $('template').value } })
-    else {
-      const entries = $('aliases')
-        .value.split('\n')
-        .filter((s) => s.trim())
-        .map((line) => {
-          const at = line.indexOf('='),
-            name = line.slice(at + 1).trim()
-          if (at <= 0 || !bots.some((bot) => bot.name.toLowerCase() === name.toLowerCase()))
-            throw Error(t('请填写有效的机器人全名。', 'Use a listed bot name.'))
-          return [line.slice(0, at).trim(), name]
-        })
-      if (new Set(entries.map(([alias]) => alias.toLowerCase())).size !== entries.length)
-        throw Error(t('别名重复，请修改后再保存。', 'Duplicate alias. Use a different name.'))
-      await save({ botAliases: Object.fromEntries(entries) })
-    }
-    if ($(id).value === submitted) {
-      dirty.delete(id)
-      if (id === 'template') $(id).value = view.template
-    }
+    const entries = $('aliases')
+      .value.split('\n')
+      .filter((s) => s.trim())
+      .map((line) => {
+        const at = line.indexOf('='),
+          name = line.slice(at + 1).trim()
+        if (at <= 0 || !bots.some((bot) => bot.name.toLowerCase() === name.toLowerCase()))
+          throw Error(t('请填写有效的机器人全名。', 'Use a listed bot name.'))
+        return [line.slice(0, at).trim(), name]
+      })
+    if (new Set(entries.map(([alias]) => alias.toLowerCase())).size !== entries.length)
+      throw Error(t('别名重复，请修改后再保存。', 'Duplicate alias. Use a different name.'))
+    await save({ botAliases: Object.fromEntries(entries) })
+    if ($(id).value === submitted) dirty.delete(id)
   })
-$('reset').onclick = guard(async () => {
-  dirty.delete('template')
-  await save({ wechatPrompt: { ...view.config.wechatPrompt, template: '' } })
-})
 function showMinutes(minutes) {
   $('minutes').value = Array.from($('minutes').options).some((o) => +o.value === minutes)
     ? String(minutes)
@@ -447,24 +413,6 @@ for (const id of ['idle', 'tokens', 'custom', 'minutes']) {
       }
       if (id === 'tokens') $('tokens').value = current.minContextTokens / 1000
       $('idle').checked = current.enabled
-    }
-  })
-}
-for (const id of ['daily', 'rotateIdle', 'rotateTurns']) {
-  $(id).onchange = guard(async () => {
-    try {
-      await save({
-        rotation: {
-          daily: $('daily').checked,
-          idleMinutes: numberField('rotateIdle', 0, 30000),
-          turns: numberField('rotateTurns', 0, 30000)
-        }
-      })
-    } finally {
-      const rotation = view.config.rotation
-      $('daily').checked = rotation.daily
-      $('rotateIdle').value = rotation.idleMinutes
-      $('rotateTurns').value = rotation.turns
     }
   })
 }

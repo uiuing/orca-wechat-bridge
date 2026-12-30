@@ -26,7 +26,7 @@ async function setup(fn: (r: Runtime) => Promise<void>) {
 test('timer rechecks desktop activity, latest usage, and working state', () =>
   setup(async (r) => {
     r.state.enabled = true
-    r.state.config.idleCompaction.enabled = true
+    assert.equal(r.state.config.idleCompaction.enabled, true)
     const profile = r.bridge.client
     let n = 0
     const page = (size: number, working: boolean, now: number): Page => ({
@@ -48,7 +48,11 @@ test('timer rechecks desktop activity, latest usage, and working state', () =>
       assert.ok(check?.(latest))
       n++
     }
+    const compacted = page(12000, false, 1)
+    compacted.latestTurn!.turn.turnId = 'compact:recent'
+    compacted.latestTurn!.turn.outcome = 'success'
     for (const status of [
+      compacted,
       page(0, false, 1),
       page(250000, false, 1),
       page(300000, true, 1),
@@ -69,6 +73,7 @@ test('timer rechecks desktop activity, latest usage, and working state', () =>
         assert.equal(b.turns, 0)
         assert.ok(b.compactAt > 0)
       } else assert.equal(n, 0)
+      if (status === compacted) assert.equal(b.turns, 0)
       r.bridge.clock.stop()
     }
   }))

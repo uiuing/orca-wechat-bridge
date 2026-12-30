@@ -1,14 +1,12 @@
 import type { activeContext } from '../orca/turn.ts'
-export const idleDefaults = { enabled: false, minContextTokens: 250000, idleMinutes: 60 }
+export const idleDefaults = { enabled: true, minContextTokens: 250000, idleMinutes: 60 }
 export interface Binding {
   id: string
   title: string
   home: boolean
   last: number
   turns: number
-  count: number
   compactAt: number
-  promptHash: string
   usage: ReturnType<typeof activeContext>
   checked?: boolean
   retryAt?: number
@@ -20,9 +18,7 @@ export function fresh(id: string, title: string, home = false): Binding {
     home,
     last: Date.now(),
     turns: 0,
-    count: 0,
     compactAt: 0,
-    promptHash: '',
     usage: null
   }
 }

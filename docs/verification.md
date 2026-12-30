@@ -1,18 +1,10 @@
 # Design and verification notes
 
-## Channel context
+## Bridge responsibilities
 
-The reference checkout (Orca 1.4.214, revision `66d8dca1f1`) and the installed desktop (1.4.328) differ. The former contains the Slack bot preamble and turn routing. Its Muse entry is a provider integration with launch and hook handling. Inspection did not find a separate Muse IM style template, or the newer Feishu, Telegram and iMessage connectors in that checkout.
+The bridge carries incoming content to the bound chat and delivers its final answer. The only optional turn header locates the progress channel. Bot instructions and style belong to the bot’s SOUL or skills. The default outbound formatter simplifies Markdown after the bot answers. Neither elapsed time nor turn count creates a new chat.
 
-The installed runtime contains the additional connectors. Its common external-message formatting identifies the app, location and sender and labels quoted history. Delivery notes indicate where the final reply goes. Slack has explicit instructions for thread replies, files and cards. Telegram formats the delivered message and Feishu/Lark also handles long replies as files. The iMessage connector participates in the same source-aware delivery path. No common mandatory word count was found.
-
-Orca CLI chat sends accept message text and delivery controls. They have no dedicated per-turn system-instruction flag. Style injection is off by default. When enabled, a compact visible header is the available way to give context while retaining standard send receipts. A template fingerprint controls expansion. First use, a changed template and the first turn after bridge compaction get full text. Following turns get a one-line cue. The effect is scoped in the wording. Prior messages remain part of the chat history, so dedicated side chats are recommended. The separate formatter only processes outbound text. Command turns bypass the template.
-
-The default Chinese text is
-
-> 本轮在微信回复。像给熟悉的同事发消息，先说结论或下一步，用短段和自然的语气。简单的事一两句即可，复杂问题按需展开，保留关键事实、数字、条件与不确定性。比较时按项分行，少用标题、星号和表格。代码保持原样，链接直接写完整网址。用户要收附件时，将可分享文件放入 {{outbox}}，另起一行写 [WECHAT_FILE:文件绝对路径]。
-
-The English default and the exact channel cues live in [format.ts](../src/bridge/format.ts). The outbox placeholder expands locally.
+Upgrade fixtures load legacy settings and bindings, then save and reload them. Obsolete templates, fingerprints, rotation counters and the global progress flag are discarded. Only explicit per-bot progress choices are retained. A saved preference to disable automatic compaction stays disabled.
 
 ## Transport and identity
 
@@ -26,7 +18,7 @@ The English default and the exact channel cues live in [format.ts](../src/bridge
 
 The latest main turn from `agentSession.history` carries `page.latestTurn.turn.contextUsage.used`. A report supplies `usedTokens`. An estimate sums only the last request’s input, cache-read and cache-creation input. A percentage, window capacity, missing field or reset yields no usable count. The estimate follows Orca’s shared context accounting and is shown explicitly as approximate.
 
-Auto-compaction is off by default. When enabled, the timer tracks the bound chat’s last activity, successful replies and most recent bridge compaction. On expiry the bridge rechecks bot membership, latest activity including desktop activity, current usage, `working`, and the same turn identity immediately before requesting compaction. Both thresholds must be exceeded. The panel accepts integer values 1–100,000 k and 1–30,000 minutes. Unknown usage cannot fire automatic compaction. A successful command resets the turn count and prompt fingerprint. Only a turn for that bot suspends its check. Read-only commands leave the idle baseline alone. A busy or temporarily unavailable chat retries after a five-minute delay. Automatic checks never send a WeChat message.
+Auto-compaction is on by default under **Advanced**, with strict limits of 250,000 active tokens and 60 minutes of inactivity. A native compaction that reduces usage below the limit prevents another request. When enabled, the timer tracks the bound chat’s last activity, successful replies and most recent bridge compaction. On expiry the bridge rechecks bot membership, latest activity including desktop activity, current usage, `working`, and the same turn identity immediately before requesting compaction. Both thresholds must be exceeded. The panel accepts integer values 1–100,000 k and 1–30,000 minutes. Unknown usage cannot fire automatic compaction. A successful command resets the turn count. Only a turn for that bot suspends its check. Read-only commands leave the idle baseline alone. A busy or temporarily unavailable chat retries after a five-minute delay. Automatic checks never send a WeChat message.
 
 The worker checks `conversationCommands` before submitting a bare `/compact`. Orca may treat the string as an ordinary message on unsupported engines. A successful wait plus a matching compact command turn confirms success. The transcript itself may only show a new user entry and omit the post-command state.
 
@@ -35,17 +27,17 @@ The worker checks `conversationCommands` before submitting a bare `/compact`. Or
 * The CLI parser preserved single and double leading dashes, a flag-shaped message and multiline content at a disposable local socket endpoint. The socket fixture accepted no real chat work.
 * Tests hold a turn open while delivering to another bot and answering status requests, check per-bot order and timers, and restart from a persisted ambiguous claim. Transport cases include sockets, child-process cancellation, timeout receipts and array-valued payloads.
 * File and media tests cover empty optional fields, hidden ancestors, file safety checks and paragraph-aware splitting. A separate Node process runs the notification CLI with network requests intercepted locally.
-* The HTML tests exercise text labels, the two save buttons, invalid input rollback, background changes during editing, and manual language selection. A separate DOM harness connects the shipped panel script to the real isolated worker.
+* The HTML tests exercise text labels, alias saving, progress control locking during changes, invalid input rollback, background changes during editing, and manual language selection. A separate DOM harness connects the shipped panel script to the real isolated worker.
 
 ## Turn updates
 
-The worker creates the optional POSIX listener only while receiving. It binds each random reference to the current pairing, claimed inbox job, bot, binding, session and original message context. A fallback context can still serve a normal reply. It cannot enable updates. The IPC client passes the host session identity. The owner-only socket protects against other OS users, while processes under the same account remain trusted.
+The worker creates the optional POSIX listener only while receiving and at least one bot has opted in. The panel saves a single bot ID at a time. The worker merges those keys under the lifecycle lock. It binds each random reference to the current pairing, claimed inbox job, bot, binding, session and original message context. A fallback context can still serve a normal reply. It cannot enable updates. The IPC client passes the host session identity. The owner-only socket protects against other OS users, while processes under the same account remain trusted.
 
-Tests exercise a real CLI process and local socket with simulated iLink delivery. They cover concurrent duplicate and conflict handling, file snapshots, changed bytes, receipt matching, typing refresh, early closure before transcript reads, bounded waits, cancellation during upload, and stale socket recovery. They also check that a failed or ambiguous event stays reserved. On a hard kill the next listener recovers the stale socket without restoring references. Worker admission and iLink acceptance cannot prove phone delivery or remote ordering.
+Tests exercise a real CLI process and local socket with simulated iLink delivery. They cover concurrent duplicate and conflict handling, file snapshots, changed bytes, receipt matching, typing refresh, early closure before transcript reads, bounded waits, cancellation during upload, and stale socket recovery. The digest covers normalized text, the attachment basename and its bytes. Regression tests cover cancellation on peer disconnect during file reads, early rejection of new events at the 64-key limit, typing refresh during a network request, and quote caching during the final 1.2-second grace period. A failed or ambiguous event stays reserved. On a hard kill the next listener recovers the stale socket without restoring references. Worker admission and iLink acceptance cannot prove phone delivery or remote ordering.
 
-An isolated macOS desktop loaded the worker with no WeChat account. The 390 px English and Chinese captures in both themes settled with no frame errors. Repeated language and update-setting changes kept the plugin at zero development changes and restarts, with zero terminals before and after the capture sequence. Windows skips the update channel. The normal reply and standalone delivery paths remain available.
+An isolated macOS desktop loaded the worker with no WeChat account. The 390 × 970 English and Chinese captures in both themes settled with no frame errors. Repeated language and update-setting changes kept the plugin at zero development changes and restarts, with zero terminals before and after the capture sequence. Windows skips the update channel. The normal reply and standalone delivery paths remain available.
 
-## Checks on macOS
+## Earlier integration checks on macOS
 
 | Check | Observation |
 | --- | --- |

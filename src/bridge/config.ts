@@ -5,11 +5,9 @@ export const configDefaults = {
   defaultBot: '',
   allowHome: false,
   botAliases: {} as Record<string, string>,
-  progressUpdates: { enabled: false, bots: {} as Record<string, boolean> },
-  wechatPrompt: { enabled: false, template: '' },
+  progressUpdates: { bots: {} as Record<string, boolean> },
   formatOutboundMarkdown: true,
-  idleCompaction: idleDefaults,
-  rotation: { idleMinutes: 0, turns: 0, daily: false }
+  idleCompaction: idleDefaults
 }
 export type Config = typeof configDefaults
 export function config(input: Config): Config {
@@ -21,9 +19,7 @@ export function config(input: Config): Config {
     if (!Number.isSafeInteger(x) || x < min || x > max) throw Error('invalid')
     return x
   }
-  const i = input.idleCompaction,
-    r = input.rotation,
-    p = input.wechatPrompt
+  const i = input.idleCompaction
   const entries = Object.entries(input.botAliases).map(([alias, target]) => {
     if (typeof target !== 'string') throw Error('invalid')
     return [alias.trim(), target.trim()]
@@ -33,31 +29,25 @@ export function config(input: Config): Config {
   if (
     !['auto', 'en', 'zh'].includes(input.language) ||
     typeof input.defaultBot !== 'string' ||
-    typeof p.template !== 'string' ||
-    p.template.length > 3000 ||
     entries.some(([a, b]) => !a || /[=\r\n@]/.test(a) || !b)
   )
     throw Error('invalid')
-  const progress = input.progressUpdates
-  const bots = progress.bots
+  const { bots } = input.progressUpdates
   if (!bots || typeof bots !== 'object' || Array.isArray(bots)) throw Error('invalid')
   return {
     progressUpdates: {
-      enabled: bool(progress.enabled),
       bots: Object.fromEntries(Object.entries(bots).map(([id, on]) => [id, bool(on)]))
     },
     language: input.language,
     defaultBot: input.defaultBot,
     allowHome: bool(input.allowHome),
     botAliases: Object.fromEntries(entries),
-    wechatPrompt: { enabled: bool(p.enabled), template: p.template.trim() },
     formatOutboundMarkdown: bool(input.formatOutboundMarkdown),
     idleCompaction: {
       enabled: bool(i.enabled),
       minContextTokens: number(i.minContextTokens / 1000, 1, 100000) * 1000,
       idleMinutes: number(i.idleMinutes)
-    },
-    rotation: { idleMinutes: number(r.idleMinutes, 0), turns: number(r.turns, 0), daily: bool(r.daily) }
+    }
   }
 }
 export function restoreConfig(saved: Partial<Config> = {}): Config {
@@ -65,14 +55,11 @@ export function restoreConfig(saved: Partial<Config> = {}): Config {
     ...configDefaults,
     ...saved,
     progressUpdates: { ...configDefaults.progressUpdates, ...saved.progressUpdates },
-    idleCompaction: { ...configDefaults.idleCompaction, ...saved.idleCompaction },
-    rotation: { ...configDefaults.rotation, ...saved.rotation },
-    wechatPrompt: { ...configDefaults.wechatPrompt, ...saved.wechatPrompt }
+    idleCompaction: { ...configDefaults.idleCompaction, ...saved.idleCompaction }
   })
 }
 export function progressEnabled(c: Config, botId: string) {
-  const { enabled, bots } = c.progressUpdates
-  return Object.hasOwn(bots, botId) ? bots[botId] : enabled
+  return c.progressUpdates.bots[botId] === true
 }
 export interface State {
   config: Config

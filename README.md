@@ -1,6 +1,6 @@
 # Orca WeChat Bridge
 
-Use a personal WeChat account to talk to local Orca bots. Pair by QR, pick a conversation for each bot, and send text, voice transcripts, pictures, videos or files. Replies come back automatically.
+Use a personal WeChat account to talk to local Orca bots. Pair by QR, pick a conversation for each bot, and send text, voice transcripts, pictures, videos or files. Replies come back automatically. The bridge handles delivery and chat selection. Keep each bot’s persona and instructions in its own SOUL or skills.
 
 This independent plugin connects directly to iLink and the WeChat CDN. Orca loads the TypeScript worker and HTML panel without a build or a runtime package install. The interface follows Orca’s theme and language. English and Simplified Chinese can also be selected manually.
 
@@ -11,16 +11,16 @@ This independent plugin connects directly to iLink and the WeChat CDN. Orca load
   <img width="340" src="docs/dark.png" alt="Dark panel in Chinese with a sample bot, conversation and model controls">
 </p>
 
-The screenshots use a demonstration QR and synthetic data. Generate your own login code in the panel.
+These earlier pairing screenshots use a demonstration QR and synthetic data. Home binding now lives under **Advanced**. Generate your own login code in the panel.
 
 ## Get started
 
 1. Use Orca desktop 1.4.328 or later with its CLI on the worker’s PATH, an installed chat agent, and at least one local bot. Sign in to your agent in Orca. The optional notification CLI needs Node.js 22.18 or newer.
 2. From a reviewed checkout, run `orca plugin inspect . --json`, then `orca plugin dev load . --json`. Review the access and use the exact approval command Orca prints. Development mode runs future edits in this directory. For a local installation use `orca plugin install . --json` instead.
-3. Open **WeChat** in the sidebar. Pick a bot and press **New chat**, or choose an existing open chat and press **Bind**. Set the default bot. Home is hidden unless you explicitly enable Home selection. Disabling that option removes existing Home bindings.
+3. Open **WeChat** in the sidebar. Pick a bot and press **New chat**, or choose an existing open chat and press **Bind**. Set the default bot. Home is hidden unless you turn on **Advanced → Allow binding Home chat**. Disabling that option removes existing Home bindings.
 4. Press **Connect**, scan with your own WeChat and confirm on your phone. Enter a verification code if requested. Send `/status` to check the binding.
 
-Keep Orca running. **Drain & stop** finishes accepted messages and stops receiving. **Stop** cancels local waits and typing. A turn already accepted by Orca can still finish there. **Unlink** clears local pairing, bindings and preferences. Remove downloaded files separately. To remove the development plugin, run `orca plugin dev unload . --json`.
+Keep Orca running. **Finish current & stop** stops receiving immediately and finishes all accepted messages, including any already queued. **Stop** cancels local waits and typing. A turn already accepted by Orca can still finish there. **Unlink** clears local pairing, bindings and preferences. Remove downloaded files separately. To remove the development plugin, run `orca plugin dev unload . --json`.
 
 ## Commands
 
@@ -35,13 +35,14 @@ Keep Orca running. **Drain & stop** finishes accepted messages and stops receivi
 | `/compact` | Request native compaction in the bound idle chat, independent of automatic thresholds. |
 | `/help` | List commands. |
 
-The first three engine settings update **bot defaults** through `bot set` and are read back. Bots may also use those defaults for automations. A matching open chat can pick them up on the next turn. Provider switches and chats with overrides may need `/new`. Fast changes **only the bound chat** for the next turn. Availability depends on the selected agent, model and host. Fast may increase usage. The bridge never edits provider config files or global hooks.
+Agent, model and effort update the bot’s **global Orca defaults**, including on the desktop. The bridge verifies each change through readback. Bots may also use those defaults for automations. A matching open chat can pick them up on the next turn. Start a new chat with `/new` after switching agents. Existing overrides may also require a new chat. Fast changes **only the bound chat** for the next turn. Availability depends on the selected agent, model and host. Fast may increase usage. The bridge never edits provider config files or global hooks.
 
 ## Conversation behavior
 
-* A binding stays put. Optional rotation by idle time, turn count or local calendar day is off by default.
-* Auto-compaction is **off by default**. When enabled, each successful WeChat exchange schedules a silent background check for that bot. The current context must exceed **250,000 tokens** and inactivity must exceed **60 minutes**. In the panel, 250 with the fixed **k** suffix means 250,000. Both limits are strict. A busy chat or temporary host error defers the check for five minutes. An unchanged or unmeasurable chat is skipped. Automatic checks write only to panel activity. Only manual `/compact` sends a WeChat confirmation. Earlier history, cumulative billing and window size never stand in for current usage. Approximate input counts are marked ≈.
-* WeChat style injection is **off by default**. With it enabled, the editable prompt is sent on the first bridged turn and after a change or compaction. Follow-ups use a short channel cue. Switching the prompt off sends no cue. The independent plain-text formatter is **on by default**. It simplifies headings, emphasis and simple pipe tables, and protects links and code fences.
+* A bot keeps the same chat until you change the binding. Use **New chat** or `/new` to start fresh, and `/continue` to confirm the current chat.
+* **Advanced → Auto-compact when idle** is **on by default**. When enabled, each successful WeChat exchange schedules a silent background check for that bot. The current context must exceed **250,000 tokens** and inactivity must exceed **60 minutes**. In the panel, 250 with the fixed **k** suffix means 250,000. Both limits are strict. A busy chat or temporary host error defers the check for five minutes. Compaction requires an idle chat with new activity since the last compaction. Unknown usage or a native compaction that already brought usage down to or below the limit skips the request. Automatic checks write only to panel activity. Only manual `/compact` sends a WeChat confirmation. Earlier history, cumulative billing and window size never stand in for current usage. Approximate input counts are marked ≈.
+* **Simplify Markdown** is **on by default**. It converts headings, emphasis and simple pipe tables to readable text while protecting links and fenced code. It affects only replies sent to WeChat. The bridge never adds style instructions to a bot’s input.
+* Upgrades preserve explicit compaction choices, including off. The worker ignores obsolete style, automatic chat replacement and global progress settings. Only explicit per-bot progress choices carry over.
 * The worker long-polls iLink for up to 35 seconds. A durable cursor and owner-only queue survive restarts. Ambiguous interrupted work is flagged and withheld from automatic resubmission. Different bots run independently. Turns for one bot stay ordered and read-only commands can run during a turn. The bridge waits in five-minute segments for up to two hours per submission. A timeout ends the local wait and leaves the Orca turn intact. Shared, failed and unverified turns yield a notice. An idle bridge runs no CLI polling or terminal sessions. Opening or refreshing the panel requests current catalogs.
 
 ## Attachments and progress
@@ -50,7 +51,7 @@ Incoming attachments are decrypted into the private `inbox` directory. The local
 
 ### Updates during a turn
 
-Turn updates are **off by default**, independent of WeChat style. Choose **Turn updates → On** for a dedicated bot. **Use default** follows **Allow turn updates by default** (`progressUpdates.enabled`, initially false). Explicit choices in `progressUpdates.bots` are keyed by bot ID and apply across chat rotation. Give that bot the [skill](skills/orca-wechat-bridge/SKILL.md) and specify when the owner authorizes updates.
+Progress is **off by default for every bot**. In **Bots and chats**, select a bot and turn on **Allow turn progress updates**. Give it the [skill](skills/orca-wechat-bridge/SKILL.md) and specify when updates are authorized. Choices in `progressUpdates.bots` are keyed by bot ID and survive manual chat changes. Turning off the last enabled bot closes the local listener.
 
 While listening, the worker adds a visible, random `WECHAT_PROGRESS` reference only to eligible turns with their own WeChat reply context. This is a routing hint. It grants no permission. Use only the current header and the original host session. The CLI requires a matching `ORCA_AGENT_SESSION_ID` or `ORCA_SESSION_ID`. Never supply an identity manually.
 
@@ -58,7 +59,7 @@ While listening, the worker adds a visible, random `WECHAT_PROGRESS` reference o
 node bin/orca-wechat-bridge.mjs --progress '<ref>' --event step-1 --text '1/5 checked.'
 ```
 
-Each event accepts short text (up to 600 Unicode code points), one outbox file, or text with a single image. Use a stable key of 1–64 ASCII letters, digits, dots, underscores or hyphens, starting with a letter or digit. The worker keeps up to 64 events per turn and 32 MiB of queued and active files. JSON status `accepted` or `duplicate` exits zero and only confirms local admission. Reusing a key with different content returns `conflict`. A stale reference returns `closed`, invalid input returns `rejected`. Never retry by changing keys or using the standalone command.
+Each event accepts short text (up to 600 Unicode code points), one outbox file, or text with a single image. Use a stable key of 1–64 ASCII letters, digits, dots, underscores or hyphens, starting with a letter or digit. The worker keeps up to 64 events per turn and 32 MiB of queued and active files. JSON status `accepted` or `duplicate` exits zero and only confirms local admission. Changing text, attachment name or file bytes under the same key returns `conflict`. A stale reference returns `closed`. Invalid input returns `rejected`. Never retry by changing keys or using the standalone command.
 
 On POSIX the private state directory must be 0700 and the local `p.sock` is 0600. Use a short path (103 bytes maximum including the socket name). Windows and unsupported paths skip updates and retain final replies. Processes running as the same OS user share this trust boundary. The reference expires after at most two hours. Completion, cancellation, failure, drain, stop, expiry or binding changes discard pending updates. A send in flight gets up to 1.2 seconds to settle. The bridge cannot recall a request already accepted by WeChat or guarantee phone delivery order. Leave the final answer to the bridge and submit each attachment only once.
 
