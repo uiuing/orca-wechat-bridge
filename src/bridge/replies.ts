@@ -108,7 +108,10 @@ export function plan(rows: Row[], body: string): ReplyPart[] {
       for (const group of run.groups ?? [run.text]) {
         for (const part of chunks(group, true)) {
           if (!part.trim()) continue
-          parts.push(lengthOf(part) > textLimit ? { document: part } : { text: part })
+          // The transport keeps separators for lossless reassembly. A
+          // message boundary already supplies the visible line break.
+          if (lengthOf(part) > textLimit) parts.push({ document: part })
+          else parts.push({ text: part.replace(/(?:\n[ \t]*)+$/, '') })
         }
       }
   }

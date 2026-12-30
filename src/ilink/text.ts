@@ -10,11 +10,13 @@ export function linesOf(text: string) {
   const result: { value: string; literal: boolean }[] = []
   for (let i = 0; i < lines.length; i++) {
     const start = i
-    const fence = lines[i].match(/^\s*(`{3,}|~{3,})/)?.[1]
+    // Backtick info strings cannot contain another backtick. A line
+    // starting with an inline code span must leave later controls visible.
+    const fence = lines[i].match(/^ {0,3}(`{3,}(?=[^`]*$)|~{3,})/)?.[1]
     if (fence) {
       while (i + 1 < lines.length) {
-        const end = lines[++i].trim()
-        if (end.startsWith(fence) && /^(?:`+|~+)$/.test(end)) break
+        const end = lines[++i].match(/^ {0,3}(`+|~+)[ \t]*\r?$/)?.[1]
+        if (end?.startsWith(fence)) break
       }
     }
     result.push({ value: lines.slice(start, i + 1).join('\n'), literal: !!fence })
@@ -23,6 +25,18 @@ export function linesOf(text: string) {
 }
 
 const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+
+// A bare ">" is a Markdown quote. Without a prompt, protect only a
+// command's options and one argument per option, never the rest of the line.
+const prompt = /^\s*(?:[$%]|PS>|[a-z]:\\[^>\r\n]*>)\s+/i
+const commandHead = String.raw`(?<!\S)[\w./~-]{1,128}(?:[ \t]+[\w./:~-]{1,128}){0,4}`
+const quoted = String.raw`(?:"[^"\n]*"|'[^'\n]*')`
+const argument = String.raw`(?:=(?:${quoted}|[^\s"']+)|[ \t]+(?:${quoted}|[\w./~][!-~]*))`
+const option = String.raw`[ \t]+--?[a-z][\w-]*${argument}?(?=$|[ \t])`
+const protectedRuns = new RegExp(
+  '(https?://[^\\s<>`]+|`+[^`\\n]+`+|' + commandHead + '(?:' + option + ')+)',
+  'gi'
+)
 
 // A normal line (including a command) travels intact. Only oversized prose
 // needs finer boundaries. Leave oversized literal units for the final reply
@@ -42,14 +56,12 @@ function* units(text: string, documents: boolean) {
             .map((line) => line.value)
             .join('\n')
     if (!value) continue
-    const command = i !== start || /^\s*[$%>]\s+/.test(value)
+    const command = i !== start || prompt.test(value)
     if (lengthOf(value) <= textLimit || (documents && (literal || command))) {
       yield value
       continue
     }
-    const pieces = value.split(
-      /(https?:\/\/[^\s<>`]+|`+[^`\n]+`+|(?<!\S)[\w./~-]{1,128}(?:[ \t]+[\w./:~-]+){0,4}[ \t]+--?[a-z].*$)/gi
-    )
+    const pieces = value.split(protectedRuns)
     for (const [j, piece] of pieces.entries()) {
       if (j % 2 && (documents || lengthOf(piece) <= textLimit)) yield piece
       else for (const { segment } of graphemes.segment(piece)) yield segment
