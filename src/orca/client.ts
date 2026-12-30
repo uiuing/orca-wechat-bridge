@@ -394,15 +394,17 @@ export class Orca {
     if (kind !== 'own') return { kind }
     return { kind, answer: await this.answer(id, text, prior, receipt, s) }
   }
-  private async replyHistory(id: string, op: string, s: AbortSignal) {
+  private async replyHistory(id: string, op: string, s: AbortSignal, needsOpener: boolean) {
     const page = await this.history(id, s).catch(() => undefined)
     if (!page) return
     let cursor = page.window?.oldest
-    // Follow the host's before cursor if the target is no longer the newest turn.
+    // latestTurn can identify the scope without showing the confirmed steers.
+    // Read back to the opener so extract can verify every intervening input.
     for (let n = 0; page.hasOlder && cursor && n < 5; n++) {
       const scope = replyScope(page, op)
       if (
         scope &&
+        (!needsOpener || page.items.some((row) => row.itemId === 'orca:' + op)) &&
         page.items.some(
           (row) =>
             row.turnScope?.turnItemId === scope &&
@@ -438,7 +440,7 @@ export class Orca {
   ) {
     const [reply, page] = await Promise.all([
       this.read(id, s),
-      this.replyHistory(receipt.sessionId, receipt.operationId, s)
+      this.replyHistory(receipt.sessionId, receipt.operationId, s, !!joined?.length)
     ])
     return {
       text: extract(

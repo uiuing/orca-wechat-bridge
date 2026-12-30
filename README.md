@@ -122,8 +122,7 @@ orca plugin types .
 tools=$(mktemp -d)
 npm install --prefix "$tools" --no-save --no-package-lock --ignore-scripts typescript@5 @types/node@22
 "$tools/node_modules/.bin/tsc" -p . --strict --noEmit --typeRoots "$PWD/.orca/types,$tools/node_modules/@types"
-rm -r "$tools/node_modules"
-rmdir "$tools"
+rm -rf "$tools"
 ```
 
 开发模式会加载后续源码变更。结束开发时运行 `orca plugin dev unload . --json`。平台覆盖、测试范围与限制见[验证记录](docs/verification.md)。

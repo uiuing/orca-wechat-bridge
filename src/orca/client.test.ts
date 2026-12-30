@@ -356,6 +356,61 @@ test('off-page lifecycle and subsequent desktop turns use latestTurn or backfill
     assert.equal(pages, newest ? 1 : 3)
   }
 })
+test('a tail with latestTurn and a final answer still backfills the opener and confirmed --now', async () => {
+  const turnScope = { turnItemId: 't' }
+  const cursor = { epoch: 'e', sequence: 301 }
+  const tools = Array.from({ length: 296 }, (_, i) => ({ itemId: String(i), body: { kind: 'tool' } }))
+  const pages: Page[] = [
+    {
+      working: false,
+      fence: 1,
+      epoch: 'e',
+      hasOlder: true,
+      window: { oldest: cursor },
+      latestTurn: {
+        itemId: 't',
+        turn: { turnId: 'turn', userItemId: 'orca:op', outcome: 'success', state: 'completed' }
+      },
+      items: [...tools.slice(-99), { itemId: 'answer', turnScope, body: entry('assistant', 'final') }]
+    },
+    {
+      working: false,
+      fence: 1,
+      epoch: 'e',
+      hasOlder: true,
+      window: { oldest: { epoch: 'e', sequence: 101 } },
+      items: [
+        { itemId: 'orca:op', turnScope, body: entry('user', 'start') },
+        { itemId: 'interim', turnScope, body: entry('assistant', 'interim') },
+        { itemId: 'orca:now', turnScope, body: entry('user', 'follow') },
+        ...tools.slice(0, -99)
+      ]
+    }
+  ]
+  const reads: unknown[] = []
+  const cli = new Orca(
+    async () => ({
+      kind: 'chat',
+      orcaSessionId: 'chat',
+      limited: true,
+      entries: [entry('assistant', 'final')]
+    }),
+    async (_, params) => {
+      reads.push(params)
+      return { ok: true, page: pages.shift() }
+    }
+  )
+  cli.send = async () => ({ sessionId: 'chat', operationId: 'op' })
+  const answer = await cli.ask('chat', 'start', s, undefined, {
+    accepted() {},
+    closed: async () => ['follow']
+  })
+  assert.equal(answer.text, 'final')
+  assert.deepEqual(reads, [
+    { sessionId: 'chat', direction: 'tail', limit: 100 },
+    { sessionId: 'chat', direction: 'before', limit: 200, cursor }
+  ])
+})
 test('fallback model effort and zero fence; cleared default tier is verified as off', async () => {
   const catalog = {
     agents: ['codex'],

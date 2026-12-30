@@ -143,8 +143,7 @@ orca plugin types .
 tools=$(mktemp -d)
 npm install --prefix "$tools" --no-save --no-package-lock --ignore-scripts typescript@5 @types/node@22
 "$tools/node_modules/.bin/tsc" -p . --strict --noEmit --typeRoots "$PWD/.orca/types,$tools/node_modules/@types"
-rm -r "$tools/node_modules"
-rmdir "$tools"
+rm -rf "$tools"
 ```
 
 The tests use fixtures and private temporary directories. Development mode loads subsequent edits. See the [verification notes](docs/verification.md) for platform coverage and limitations.
