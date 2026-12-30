@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { accepts, Expired, Link, login, type Incoming } from '../ilink/client.ts'
 import { qrPng } from '../ilink/qr.ts'
 import { Bridge } from './bridge.ts'
-import { type State, initial, describe, config, language } from './config.ts'
+import { type State, initial, describe, restoreConfig, language } from './config.ts'
 import { store, privateDir, readJson } from './files.ts'
 import { Queue } from './routing.ts'
 
@@ -18,7 +18,11 @@ export function enqueue(state: State, messages: Incoming[], cursor?: string) {
         createHash('sha256').update(JSON.stringify(message)).digest('hex')
     )
     if (state.seen.includes(id) || state.pending.some((job) => job.id === id)) continue
-    state.pending.push({ id, message })
+    if (message.context_token) c.context = message.context_token
+    state.pending.push({
+      id,
+      message: { ...message, context_token: message.context_token || c.context }
+    })
   }
   if (cursor !== undefined) state.cursor = cursor
 }
@@ -50,8 +54,8 @@ export class Runtime {
   }
   async init() {
     await privateDir(this.dir)
-    this.state = await readJson(this.dir, 'state', initial())
-    this.state.config = config(this.state.config)
+    const saved = await readJson<Partial<State>>(this.dir, 'state', {})
+    this.state = { ...initial(), ...saved, config: restoreConfig(saved.config) }
     this.mode = this.state.expired ? 'expired' : this.state.credentials ? 'paused' : 'offline'
     if (this.state.enabled && this.state.credentials && !this.state.expired) await this.start()
   }
@@ -195,8 +199,9 @@ export class Runtime {
     await this.save()
   }
   async consume(link: Link, receive: AbortSignal, send: AbortSignal) {
-    const delivery = this.deliver(link, receive, send)
-    const polling = this.poll(link, receive)
+    const incoming = AbortSignal.any([receive, send])
+    const delivery = this.deliver(link, incoming, send)
+    const polling = this.poll(link, incoming).finally(() => this.wake?.())
     try {
       await Promise.all([delivery, polling])
     } finally {
@@ -206,45 +211,74 @@ export class Runtime {
       await Promise.allSettled([delivery, polling])
     }
   }
-  private async deliver(link: Link, receive: AbortSignal, send: AbortSignal) {
-    while (!send.aborted) {
-      const job = this.state.pending[0]
-      if (job) {
-        // Claim before effect. After an interrupted send the receipt may already
-        // have been admitted. Surface the ambiguity instead of submitting twice.
-        if (job.started)
-          this.log('中断的消息未重发，请在 Orca 核对。', 'Interrupted message withheld. Check Orca.')
-        else {
-          job.started = true
-          if (job.message.context_token) link.credentials.context = job.message.context_token
-          this.log('收到微信消息', 'WeChat message received')
-          await this.save()
-          try {
-            await this.bridge.handle(link, job.message, send)
-          } catch (e) {
-            if (e instanceof Expired) {
-              this.expire()
-              return
-            }
-            if (send.aborted) return
-            const pair = describe(e)
-            this.log(...pair)
-            await link.text(pair[this.locale === 'zh' ? 0 : 1], send).catch((error) => {
-              if (error instanceof Expired) this.expire()
-            })
-          }
+  private async deliverOne(link: Link, job: State['pending'][number], signal: AbortSignal) {
+    const claim = async () => {
+      signal.throwIfAborted()
+      // Claim only after reaching the head of the target bot's queue. A stopped
+      // worker can still resume messages that never began dispatch.
+      if (job.started) return
+      job.started = true
+      this.log('收到微信消息', 'WeChat message received')
+      await this.save()
+      signal.throwIfAborted()
+    }
+    if (job.started) {
+      this.log('中断的消息未重发，请在 Orca 核对。', 'Interrupted message withheld. Check Orca.')
+    } else {
+      try {
+        await this.bridge.handle(link, job.message, signal, claim, (botId) => {
+          // A later /use or alias edit must not redirect an earlier queued
+          // message after a restart. The next state write persists the pin.
+          if (job.botId && job.botId !== botId) throw Error('target-changed')
+          job.botId = botId
+        })
+      } catch (e) {
+        if (e instanceof Expired) {
+          this.expire()
+          return
         }
-        this.state.seen = [...this.state.seen.slice(-1023), job.id]
-        this.state.pending.shift()
-        if (!this.state.pending.length && !receive.aborted) this.bridge.armAll()
-        await this.save()
-        continue
+        if (signal.aborted) return
+        await claim()
+        const pair = describe(e)
+        this.log(...pair)
+        await link
+          .text(pair[this.locale === 'zh' ? 0 : 1], signal, undefined, job.message.context_token)
+          .catch((error) => {
+            if (error instanceof Expired) this.expire()
+          })
       }
-      if (receive.aborted) return
-      await new Promise<void>((resolve) => {
-        this.wake = resolve
-      })
-      this.wake = undefined
+    }
+    this.state.seen = [...this.state.seen.slice(-1023), job.id]
+    this.state.pending = this.state.pending.filter((item) => item.id !== job.id)
+    await this.save()
+  }
+  private async deliver(link: Link, receive: AbortSignal, send: AbortSignal) {
+    const active = new Map<string, Promise<void>>()
+    let failure: unknown
+    try {
+      while (!send.aborted) {
+        if (failure) throw failure
+        for (const job of this.state.pending) {
+          if (active.has(job.id)) continue
+          const work = this.deliverOne(link, job, send)
+            .catch((error) => {
+              failure = error
+            })
+            .finally(() => {
+              active.delete(job.id)
+              this.wake?.()
+            })
+          active.set(job.id, work)
+        }
+        if (receive.aborted && !active.size) return
+        await new Promise<void>((resolve) => {
+          this.wake = resolve
+        })
+        this.wake = undefined
+      }
+    } finally {
+      if (failure) this.delivery?.abort()
+      await Promise.allSettled(active.values())
     }
   }
   private async poll(link: Link, receive: AbortSignal) {
@@ -259,7 +293,6 @@ export class Runtime {
           size = this.state.pending.length
         enqueue(this.state, result.msgs ?? [], result.get_updates_buf)
         const added = this.state.pending.length > size
-        if (added) this.bridge.clock.stop()
         if (prior !== this.state.cursor || added) await this.save()
         if (added) this.wake?.()
         if (!added && Date.now() - started < 2000) await delay(2000, undefined, { signal: receive })

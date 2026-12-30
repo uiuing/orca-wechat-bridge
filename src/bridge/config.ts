@@ -5,7 +5,7 @@ export const configDefaults = {
   defaultBot: '',
   allowHome: false,
   botAliases: {} as Record<string, string>,
-  wechatPrompt: { enabled: true, template: '' },
+  wechatPrompt: { enabled: false, template: '' },
   formatOutboundMarkdown: true,
   idleCompaction: idleDefaults,
   rotation: { idleMinutes: 0, turns: 0, daily: false }
@@ -23,14 +23,18 @@ export function config(input: Config): Config {
   const i = input.idleCompaction,
     r = input.rotation,
     p = input.wechatPrompt
-  const entries = Object.entries(input.botAliases)
+  const entries = Object.entries(input.botAliases).map(([alias, target]) => {
+    if (typeof target !== 'string') throw Error('invalid')
+    return [alias.trim(), target.trim()]
+  })
+  if (new Set(entries.map(([alias]) => alias.toLowerCase())).size !== entries.length)
+    throw Error('duplicate-alias')
   if (
     !['auto', 'en', 'zh'].includes(input.language) ||
     typeof input.defaultBot !== 'string' ||
     typeof p.template !== 'string' ||
     p.template.length > 3000 ||
-    entries.some(([a, b]) => !a.trim() || /[=\n@]/.test(a) || !b || typeof b !== 'string') ||
-    new Set(entries.map(([a]) => a.toLowerCase())).size !== entries.length
+    entries.some(([a, b]) => !a || /[=\r\n@]/.test(a) || !b)
   )
     throw Error('invalid')
   return {
@@ -48,6 +52,15 @@ export function config(input: Config): Config {
     rotation: { idleMinutes: number(r.idleMinutes, 0), turns: number(r.turns, 0), daily: bool(r.daily) }
   }
 }
+export function restoreConfig(saved: Partial<Config> = {}): Config {
+  return config({
+    ...configDefaults,
+    ...saved,
+    idleCompaction: { ...configDefaults.idleCompaction, ...saved.idleCompaction },
+    rotation: { ...configDefaults.rotation, ...saved.rotation },
+    wechatPrompt: { ...configDefaults.wechatPrompt, ...saved.wechatPrompt }
+  })
+}
 export interface State {
   config: Config
   bindings: Record<string, Binding>
@@ -58,7 +71,7 @@ export interface State {
   seen: string[]
   quotes: Record<string, string>
   logs: { at: number; zh: string; en: string }[]
-  pending: { id: string; message: Incoming; started?: boolean }[]
+  pending: { id: string; message: Incoming; started?: boolean; botId?: string }[]
 }
 export function initial(): State {
   return {
@@ -77,6 +90,7 @@ export function language(value: string) {
   return /^zh/i.test(value.trim()) ? 'zh' : 'en'
 }
 const messages: Record<string, [string, string]> = {
+  'native-cli-required': ['请使用原生 Orca 可执行文件。', 'Use the native Orca executable.'],
   'no-bot': [
     '请先用 /bots 查看，再用 /use 选择可用的机器人。',
     'Use /bots, then /use to select an available bot.'
@@ -96,7 +110,13 @@ const messages: Record<string, [string, string]> = {
   'shared-turn': ['本轮合并了其他输入，请在 Orca 查看。', 'This turn included other input. Check Orca.'],
   'compact-unavailable': ['该会话未报告压缩能力。', 'Compaction is unavailable for this chat.'],
   'compact-unverified': ['未确认压缩成功。', 'Could not verify compaction.'],
-  busy: ['对话仍在工作，已跳过压缩。', 'Chat busy. Skipped compaction.'],
+  'duplicate-alias': ['别名重复，请修改后再保存。', 'Duplicate alias. Use a different name.'],
+  'wait-timeout': ['本轮等待已超时，请在 Orca 查看进度。', 'Wait timed out. Check progress in Orca.'],
+  'use-name': ['请发送 /use 机器人名称。', 'Send /use followed by the bot name.'],
+  'empty-message': ['请在机器人名称后输入消息。', 'Enter a message after the bot name.'],
+  附件大小超限: ['附件不能为空且不能超过 32 MiB。', 'Files must be non-empty and at most 32 MiB.'],
+  busy: ['机器人正忙，请稍后重试。', 'Bot busy. Try again later.'],
+  'compaction-busy': ['对话仍在工作，已跳过压缩。', 'Chat busy. Skipped compaction.'],
   'unsafe-file': [
     '文件未发送，请检查发件目录和文件权限。',
     'File withheld. Check the outbox and file permissions.'

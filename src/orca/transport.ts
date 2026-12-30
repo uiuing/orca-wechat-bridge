@@ -27,9 +27,15 @@ function result(raw: string) {
     )
   return value.result
 }
+export function cliPath(platform: NodeJS.Platform, configured?: string) {
+  if (platform !== 'win32') return configured || (platform === 'linux' ? 'orca-ide' : 'orca')
+  // Never pass message text through a command interpreter.
+  if (configured && /\.(?:bat|cmd)$/i.test(configured)) throw Error('native-cli-required')
+  return configured || 'orca.exe'
+}
 export function command(args: string[], signal: AbortSignal, timeout = 45000): Promise<any> {
   signal.throwIfAborted()
-  const cli = process.env.ORCA_CLI_COMMAND || (process.platform === 'linux' ? 'orca-ide' : 'orca')
+  const cli = cliPath(process.platform, process.env.ORCA_CLI_COMMAND)
   return new Promise((resolve, reject) => {
     execFile(
       cli,
@@ -91,7 +97,8 @@ export async function local(method: Method, params: unknown, signal: AbortSignal
     socket.once('close', () => reject(Error('Orca disconnected')))
   })
 }
-function ordered(value: unknown): unknown {
+export function ordered(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(ordered)
   if (value && typeof value === 'object')
     return Object.fromEntries(
       Object.entries(value)

@@ -6,7 +6,19 @@ import { choices, type Field } from './orca/client.ts'
 import { activeContext } from './orca/turn.ts'
 let runtime: Runtime | undefined
 
-export async function request(r: Runtime, input: Record<string, unknown>, s: AbortSignal) {
+export function request(r: Runtime, input: Record<string, unknown>, s: AbortSignal) {
+  const run = () => {
+    s.throwIfAborted()
+    return dispatch(r, input, s)
+  }
+  // Only connection transitions and short local writes share this lock.
+  return ['login', 'verify', 'start', 'stop', 'drain', 'logout', 'configure'].includes(
+    String(input.action)
+  )
+    ? r.lifecycle.run('actions', run)
+    : run()
+}
+async function dispatch(r: Runtime, input: Record<string, unknown>, s: AbortSignal) {
   const { state, bridge } = r
   const { client } = bridge
   const action = input.action
@@ -16,10 +28,14 @@ export async function request(r: Runtime, input: Record<string, unknown>, s: Abo
     const next = config({ ...state.config, ...patch })
     if (patch.wechatPrompt) for (const b of Object.values(state.bindings)) b.promptHash = ''
     if (!next.allowHome)
-      for (const [key, b] of Object.entries(state.bindings)) if (b.home) delete state.bindings[key]
+      for (const [key, b] of Object.entries(state.bindings))
+        if (b.home) {
+          bridge.clock.clear(key)
+          delete state.bindings[key]
+        }
     if (patch.idleCompaction) for (const b of Object.values(state.bindings)) b.checked = false
     state.config = next
-    bridge.armAll()
+    if (patch.idleCompaction) bridge.armAll()
     await r.save()
     return r.snapshot()
   }
@@ -45,12 +61,11 @@ export async function request(r: Runtime, input: Record<string, unknown>, s: Abo
         binding ? client.history(binding.id, s, 1).catch(() => undefined) : undefined,
         binding ? client.session(bot, binding.id, s).catch(() => undefined) : undefined
       ])
-      if (binding) binding.usage = activeContext(page)
       const current = options
       return {
         chats,
         choice: choices(bot, catalog, current),
-        usage: binding?.usage ?? null,
+        usage: activeContext(page),
         live: current
           ? [
               current.model,
@@ -129,7 +144,7 @@ export default async function activate(orca: OrcaWorkerApi) {
         await orca.storage.set('locale', input.locale)
         r.change()
       }
-      const result = await r.lifecycle.run('actions', () => request(r, input, signal))
+      const result = await request(r, input, signal)
       return JSON.parse(JSON.stringify(result))
     } catch (e) {
       const pair = describe(e)

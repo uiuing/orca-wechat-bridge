@@ -2,11 +2,14 @@ import type { Bot } from '../orca/client.ts'
 const lower = (s: string) => s.toLowerCase()
 export function route(raw: string, bots: Bot[], aliases: Record<string, string>, defaultId: string) {
   const text = raw.trimStart()
+  if (/^\/use\s*$/i.test(text)) throw Error('use-name')
   const use = /^\/use\s+/i.exec(text)
   const addressed = text.startsWith('@') || Boolean(use)
   const body = use ? text.slice(use[0].length).trim() : text.slice(1)
   const entries = [
-    ...Object.entries(aliases).sort(([a], [b]) => b.length - a.length),
+    ...Object.entries(aliases)
+      .filter(([, target]) => bots.some((b) => !b.paused && lower(b.name) === lower(target)))
+      .sort(([a], [b]) => b.length - a.length),
     ...bots.map((b) => [b.name, b.name]).sort(([a], [b]) => b.length - a.length)
   ]
   const hit = addressed
@@ -28,13 +31,28 @@ export function route(raw: string, bots: Bot[], aliases: Record<string, string>,
 }
 export class Queue {
   pending = new Map<string, Promise<unknown>>()
-  async run<T>(key: string, job: () => Promise<T>): Promise<T> {
-    const work = (this.pending.get(key) ?? Promise.resolve()).catch(() => {}).then(job)
+  async run<T>(key: string, job: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    signal?.throwIfAborted()
+    const prior = this.pending.get(key)
+    let onAbort: (() => void) | undefined
+    const work = (prior ?? Promise.resolve())
+      .catch(() => {})
+      .then(() => {
+        if (onAbort) signal?.removeEventListener('abort', onAbort)
+        signal?.throwIfAborted()
+        return job()
+      })
+      .finally(() => {
+        if (this.pending.get(key) === work) this.pending.delete(key)
+      })
     this.pending.set(key, work)
-    try {
-      return await work
-    } finally {
-      if (this.pending.get(key) === work) this.pending.delete(key)
-    }
+    if (!prior || !signal) return work
+    // A cancelled waiter can leave immediately, but its place stays reserved
+    // until the preceding work settles. Later jobs cannot jump the queue.
+    const cancelled = new Promise<never>((_, reject) => {
+      onAbort = () => reject(signal.reason)
+      signal.addEventListener('abort', onAbort, { once: true })
+    })
+    return Promise.race([work, cancelled])
   }
 }

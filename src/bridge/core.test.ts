@@ -12,7 +12,7 @@ import {
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { config, initial } from './config.ts'
+import { config, initial, describe } from './config.ts'
 import { enqueue, Runtime } from './runtime.ts'
 import { route, Queue } from './routing.ts'
 import { fresh, idleDefaults, deadline, due, IdleTimers } from './idle.ts'
@@ -90,23 +90,29 @@ test('per-bot serialization survives failures and allows other bots', async () =
 })
 test('strict 250k AND >60 minutes; no pure time fallback or repeat', () => {
   const b = fresh('a', 'test')
-  assert.deepEqual(idleDefaults, { enabled: true, minContextTokens: 250000, idleMinutes: 60 })
-  assert.equal(deadline(b, idleDefaults), Infinity)
+  const policy = { ...idleDefaults, enabled: true }
+  assert.equal(initial().config.wechatPrompt.enabled, false)
+  assert.equal(initial().config.formatOutboundMarkdown, true)
+  assert.deepEqual(idleDefaults, { enabled: false, minContextTokens: 250000, idleMinutes: 60 })
+  assert.equal(deadline(b, policy), Infinity)
   b.turns = 1
-  assert.equal(deadline(b, idleDefaults), b.last + 3600001)
+  b.usage = { tokens: 300000, estimated: false }
+  assert.equal(deadline(b, idleDefaults), Infinity)
+  assert.equal(due(b, idleDefaults, b.last + 7200000), false)
+  assert.equal(deadline(b, policy), b.last + 3600001)
   for (const tokens of [null, 1, 250000, 250001]) {
     b.usage = tokens ? { tokens, estimated: false } : null
-    assert.equal(due(b, idleDefaults, b.last + 86400000), tokens === 250001)
-    assert.equal(due(b, idleDefaults, b.last + 3600000), false)
+    assert.equal(due(b, policy, b.last + 86400000), tokens === 250001)
+    assert.equal(due(b, policy, b.last + 3600000), false)
   }
   b.compactAt = b.last
-  assert.equal(due(b, idleDefaults, b.last + 3600001), false)
+  assert.equal(due(b, policy, b.last + 3600001), false)
   b.compactAt = 0
   b.turns = 0
-  assert.equal(due(b, idleDefaults, b.last + 3600001), false)
+  assert.equal(due(b, policy, b.last + 3600001), false)
   const c = initial().config
   for (const v of [0, -1, 1555, 100001000, Infinity])
-    assert.throws(() => config({ ...c, idleCompaction: { ...idleDefaults, minContextTokens: v } }))
+    assert.throws(() => config({ ...c, idleCompaction: { ...policy, minContextTokens: v } }))
 })
 test('timer cancellation prevents a delayed operation', async () => {
   const clock = new IdleTimers()
@@ -229,3 +235,92 @@ test('end-to-end handler stops typing and counts only a verified answer', () =>
     assert.equal(b.turns, 1)
     assert.deepEqual(calls, ['typing', 'answer', 'stop', 'typing', 'stop'])
   }))
+
+test('only real line starts and bounded emphasis are cleaned', () => {
+  for (const text of [
+    'See https://example.org - great tool',
+    'Use `foo` - it works',
+    'Issue `foo` # 1',
+    'x**n + y**m',
+    'src/**/test/**/index.ts',
+    'a\\**\\test\\**\\file',
+    '2**3**4',
+    '**/foo/**/bar'
+  ]) {
+    assert.equal(outbound(text).text, text)
+  }
+  assert.equal(outbound('## **Header**\n- **中文**').text, 'Header\n• 中文')
+})
+test('language tags and short fences never close a code block or release file markers', () => {
+  for (const mark of ['```', '~~~~']) {
+    const code = [
+      mark + 'md',
+      mark + 'js',
+      '**bold**',
+      '[WECHAT_FILE:/skip]',
+      mark.slice(1),
+      '# unchanged',
+      mark + '  '
+    ].join('\n')
+    const result = outbound(code + '\n## **Outside**')
+    assert.equal(result.text, code + '\nOutside')
+    assert.deepEqual(result.files, [])
+  }
+})
+test('stale aliases fall through to full names and bare use is a command', () => {
+  assert.equal(route('@Demo hi', bots, { Demo: 'missing' }, '').bot.id, '1')
+  assert.equal(
+    route('@Demo hi', [bots[0], { ...bots[1], paused: true }], { Demo: bots[1].name }, '').bot.id,
+    '1'
+  )
+  assert.throws(() => route(' /USE ', bots, {}, '1'), /use-name/)
+})
+test('hidden outbox ancestors are allowed but private data and hidden descendants stay blocked', () =>
+  fixture(async (dir) => {
+    const root = join(dir, '.private', 'outbox'),
+      state = join(dir, 'state')
+    await mkdir(root, { recursive: true })
+    await mkdir(state)
+    const file = join(root, 'report.txt')
+    await writeFile(file, 'report')
+    assert.equal((await safeFile(file, state, root)).toString(), 'report')
+    await mkdir(join(root, '.config'))
+    const hidden = join(root, '.config', 'report')
+    await writeFile(hidden, 'private')
+    await assert.rejects(safeFile(hidden, state, root))
+    await assert.rejects(safeFile(file, join(dir, '.private'), root))
+  }))
+test('upgrade fills nested defaults, trims aliases and preserves saved choices', () =>
+  fixture(async (dir) => {
+    await store(dir, 'state', {
+      config: {
+        botAliases: { ' fast ': ' Demo Bot ' },
+        wechatPrompt: { template: 'Hello' },
+        rotation: { daily: true },
+        idleCompaction: { idleMinutes: 120 }
+      }
+    })
+    const r = new Runtime(dir)
+    await r.init()
+    const cfg = r.state.config
+    assert.deepEqual(cfg.idleCompaction, { enabled: false, idleMinutes: 120, minContextTokens: 250000 })
+    assert.deepEqual(cfg.wechatPrompt, { enabled: false, template: 'Hello' })
+    assert.deepEqual(cfg.rotation, { daily: true, idleMinutes: 0, turns: 0 })
+    assert.deepEqual(cfg.botAliases, { fast: 'Demo Bot' })
+    assert.equal(cfg.formatOutboundMarkdown, true)
+    assert.throws(
+      () => config({ ...cfg, botAliases: { a: 'Demo', ' A ': 'Demo Bot' } }),
+      /duplicate-alias/
+    )
+    cfg.idleCompaction.enabled = true
+    cfg.wechatPrompt.enabled = true
+    await r.save()
+    const restored = new Runtime(dir)
+    await restored.init()
+    assert.deepEqual(restored.state.config, cfg)
+  }))
+test('busy messages distinguish compaction and model changes; empty file reports bounds', () => {
+  assert.doesNotMatch(describe(Error('busy'))[1], /compaction/i)
+  assert.match(describe(Error('compaction-busy'))[1], /compaction/)
+  assert.match(describe(Error('附件大小超限'))[1], /32 MiB/)
+})

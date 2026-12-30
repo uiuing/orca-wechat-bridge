@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtemp, rm, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
-import { Link, login, Expired, parseWire, loginOrigin, cdnUrl, CDN, API } from './client.ts'
+import { chunks, Link, login, Expired, parseWire, loginOrigin, cdnUrl, CDN, API } from './client.ts'
 import { mediaKey, crypt, upload, receive } from './media.ts'
 import { matrix, qrPng, qrSvg, qrText } from './qr.ts'
 const signal = new AbortController().signal
@@ -114,7 +114,7 @@ test('AES-128 ECB CDN bidirectional media, strict metadata and local filenames',
           const body = JSON.parse(String(init?.body))
           assert.equal(body.rawsize, raw.length)
           assert.equal(body.filesize, 32)
-          return Response.json({ upload_param: 'sample' })
+          return Response.json({ upload_param: 'sample', upload_full_url: '' })
         }
         assert.ok(String(url).startsWith(CDN))
         assert.equal(new Headers(init?.headers).has('Authorization'), false)
@@ -127,6 +127,10 @@ test('AES-128 ECB CDN bidirectional media, strict metadata and local filenames',
       async () => {
         for (const file of ['sample.png', 'sample.mp4', 'sample.pdf']) {
           const part = await upload(link, file, raw, signal)
+          if (part.image_item) {
+            part.image_item.aeskey = ''
+            part.image_item.media.full_url = ''
+          }
           if (part.file_item) part.file_item.file_name = '../escape.pdf'
           const path = (await receive(part, dir, signal))!
           assert.equal(dirname(path), dir)
@@ -154,3 +158,36 @@ test('typing is cancelled even if the turn fails', () =>
     }
   ))
 const events: number[] = []
+
+test('long replies prefer paragraphs then lines and preserve Unicode, links and exact text', () => {
+  const paragraph = 'x'.repeat(1600) + '\n\n'
+  const line = 'a'.repeat(1750) + '\n'
+  const link = 'https://example.org/' + 'z'.repeat(80)
+  assert.equal([...chunks(paragraph + 'abc\n' + 'y'.repeat(200))][0], paragraph)
+  assert.deepEqual([...chunks(line + link)], [line, link])
+  const emoji = '🐋'.repeat(1901)
+  assert.equal([...chunks(emoji)].join(''), emoji)
+  assert.equal(Array.from([...chunks(emoji)][0]).length, 1800)
+})
+test('overlapping replies share one typing lease until the final release', () =>
+  mock(
+    async (url, init) => {
+      if (String(url).endsWith('getconfig')) return Response.json({ typing_ticket: 'sample' })
+      events.push(JSON.parse(String(init?.body)).status)
+      return Response.json({})
+    },
+    async () => {
+      events.length = 0
+      const first = link.typing(signal, () => {}),
+        second = link.typing(signal, () => {})
+      await new Promise((r) => setTimeout(r, 10))
+      await first()
+      await first()
+      assert.deepEqual(events, [1])
+      await second()
+      assert.deepEqual(events, [1, 2])
+    }
+  ))
+test('zero-byte outgoing media is rejected before an upload ticket', async () => {
+  await assert.rejects(upload(link, 'empty.bin', Buffer.alloc(0), signal), /附件大小超限/)
+})

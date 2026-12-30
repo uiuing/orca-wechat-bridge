@@ -1,0 +1,75 @@
+import { test } from 'orca/testing'
+import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { pathToFileURL } from 'node:url'
+import { initial } from './config.ts'
+import { store } from './files.ts'
+
+test('standalone CLI delivers only to the paired owner and rejects unsafe files or expired credentials', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'wx-cli-'))
+  try {
+    const dir = join(home, 'state'),
+      out = join(home, 'Downloads', 'WeChat Outbox')
+    await mkdir(dir, { mode: 0o700 })
+    await mkdir(out, { recursive: true })
+    const file = join(out, 'test.txt')
+    await writeFile(file, 'fixture')
+    const state = initial()
+    state.credentials = { owner: 'owner', token: 'fixture', context: 'sample', bot: 'bot' }
+    state.config.language = 'en'
+    await store(dir, 'state', state)
+    const intercept = join(home, 'offline.mjs')
+    await writeFile(
+      intercept,
+      `
+    import assert from 'node:assert/strict'
+    globalThis.fetch=async(url,init)=>{
+      if(String(url).includes('/getuploadurl'))return Response.json({upload_param:'fixture'})
+      if(String(url).includes('/c2c/upload?'))return new Response(null,{headers:{'x-encrypted-param':'uploaded'}})
+      assert.ok(String(url).endsWith('/sendmessage'))
+      const {msg}=JSON.parse(init.body)
+      assert.equal(msg.to_user_id,'owner')
+      assert.equal(msg.context_token,'sample')
+      const item=msg.item_list[0]
+      console.log(item.text_item?.text??item.file_item.file_name)
+      return Response.json({ret:0})
+    }
+  `
+    )
+    const run = (...args: string[]) =>
+      promisify(execFile)(
+        process.execPath,
+        [
+          '--import',
+          pathToFileURL(intercept).href,
+          'bin/orca-wechat-bridge.mjs',
+          '--state-dir',
+          dir,
+          ...args
+        ],
+        {
+          env: {
+            HOME: home,
+            USERPROFILE: home,
+            PATH: process.env.PATH,
+            SystemRoot: process.env.SystemRoot
+          },
+          timeout: 10000
+        }
+      )
+    const result = await run('--text', 'hello', '--file', file)
+    assert.deepEqual(result.stdout.trim().split(/\r?\n/), ['hello', 'test.txt', 'Sent'])
+    await assert.rejects(run('--file', join(dir, 'state.json')), /File withheld/)
+    await writeFile(file, '')
+    await assert.rejects(run('--file', file), /32 MiB/)
+    state.expired = true
+    await store(dir, 'state', state)
+    await assert.rejects(run('--text', 'hello'), /Login expired/)
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})

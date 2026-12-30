@@ -39,11 +39,9 @@ function protect(text: string, fn: (value: string) => string) {
     .join('')
 }
 function plain(line: string) {
-  return protect(line, (s) =>
-    s
-      .replace(/^\s{0,3}#{1,6}\s+/, '')
-      .replace(/^\s*[*-]\s+/, '• ')
-      .replace(/(?<![\d*])\*\*(?=\S)([^*]+?)\*\*(?![\d*])/g, '$1')
+  const content = line.replace(/^\s{0,3}#{1,6}\s+/, '').replace(/^\s*[*-]\s+/, '• ')
+  return protect(content, (s) =>
+    s.replace(/(?<![\w*\\/])\*\*(?=\S)([^*]+?)(?<!\s)\*\*(?![\w*\\/])/g, '$1')
   )
 }
 function cells(row: string) {
@@ -63,7 +61,7 @@ export function outbound(text: string, clean = true) {
       marker = line.match(/^\s*(`{3,}|~{3,})/)?.[1]
     if (marker || fence) {
       if (!fence) fence = marker!
-      else if (marker?.startsWith(fence)) fence = ''
+      else if (marker?.startsWith(fence) && line.trim() === marker) fence = ''
       result.push(line)
       continue
     }

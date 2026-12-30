@@ -2,6 +2,8 @@
 const $ = (id) => document.getElementById(id)
 const labels = {
   微信: 'WeChat',
+  '默认关闭，开启后仅在后台静默执行。': 'Off by default. Runs silently in the background when enabled.',
+  '默认关闭，消息原文直接发送。': 'Off by default. Messages are sent without a style prompt.',
   '跟随 Orca': 'Use Orca language',
   扫码连接: 'Connect',
   启动: 'Start',
@@ -64,6 +66,7 @@ while (walker.nextNode()) {
 let view,
   bots = [],
   detail,
+  detailBot,
   version = 0
 const t = (zh, en) => (view?.locale === 'en' ? en : zh)
 const dirty = new Set()
@@ -92,7 +95,7 @@ async function api(action, args = {}) {
 function guard(fn) {
   return async (event) => {
     event?.preventDefault?.()
-    notice('')
+    if (event?.currentTarget) notice('')
     const button = event?.currentTarget
     if (button?.tagName === 'BUTTON') button.disabled = true
     try {
@@ -219,10 +222,9 @@ function render(next, init = false) {
   $('home').checked = c.allowHome
   $('idle').checked = i.enabled
   $('timing').hidden = !i.enabled
-  $('minutes').value = Array.from($('minutes').options).some((o) => +o.value === i.idleMinutes)
-    ? String(i.idleMinutes)
-    : '0'
-  $('customRow').hidden = $('minutes').value !== '0'
+  $('idleOff').hidden = i.enabled
+  $('promptOff').hidden = c.wechatPrompt.enabled
+  if (!dirty.has('custom')) showMinutes(i.idleMinutes)
   for (const [key, val] of Object.entries({
     tokens: i.minContextTokens / 1000,
     custom: i.idleMinutes,
@@ -256,8 +258,11 @@ function render(next, init = false) {
 async function inspect() {
   const id = $('bot').value,
     n = ++version
-  detail = undefined
-  drawDetail()
+  if (detailBot !== id) {
+    detail = undefined
+    detailBot = id
+    drawDetail()
+  }
   if (!id) return
   const data = await api('inspect', { bot: id })
   if (n === version && id === $('bot').value) {
@@ -346,6 +351,7 @@ for (const id of ['aliases', 'template']) $(id).oninput = () => dirty.add(id)
 for (const button of document.querySelectorAll('[data-save]'))
   button.onclick = guard(async () => {
     const id = button.dataset.save
+    const submitted = $(id).value
     if (id === 'template')
       await save({ wechatPrompt: { ...view.config.wechatPrompt, template: $('template').value } })
     else {
@@ -359,44 +365,78 @@ for (const button of document.querySelectorAll('[data-save]'))
             throw Error(t('请填写有效的机器人全名。', 'Use a listed bot name.'))
           return [line.slice(0, at).trim(), name]
         })
+      if (new Set(entries.map(([alias]) => alias.toLowerCase())).size !== entries.length)
+        throw Error(t('别名重复，请修改后再保存。', 'Duplicate alias. Use a different name.'))
       await save({ botAliases: Object.fromEntries(entries) })
     }
-    dirty.delete(id)
+    if ($(id).value === submitted) {
+      dirty.delete(id)
+      if (id === 'template') $(id).value = view.template
+    }
   })
 $('reset').onclick = guard(async () => {
   dirty.delete('template')
   await save({ wechatPrompt: { ...view.config.wechatPrompt, template: '' } })
 })
-for (const id of ['idle', 'tokens', 'custom', 'minutes'])
+function showMinutes(minutes) {
+  $('minutes').value = Array.from($('minutes').options).some((o) => +o.value === minutes)
+    ? String(minutes)
+    : '0'
+  $('customRow').hidden = $('minutes').value !== '0'
+}
+function numberField(id, min, max) {
+  const raw = $(id).value
+  const n = Number(raw)
+  if (!String(raw).trim() || !Number.isSafeInteger(n) || n < min || n > max)
+    throw Error(t('请输入范围内的整数', 'Enter a whole number in range') + ' (' + min + '–' + max + ')')
+  return n
+}
+$('custom').oninput = () => dirty.add('custom')
+for (const id of ['idle', 'tokens', 'custom', 'minutes']) {
   $(id).onchange = guard(async () => {
     if (id === 'minutes' && $('minutes').value === '0') {
+      dirty.add('custom')
       $('customRow').hidden = false
       $('custom').focus()
       return
     }
-    const minContextTokens = Number($('tokens').value) * 1000,
-      idleMinutes = Number($('minutes').value) || Number($('custom').value)
-    if (
-      !Number.isInteger(minContextTokens / 1000) ||
-      minContextTokens < 1000 ||
-      minContextTokens > 100000000 ||
-      !Number.isInteger(idleMinutes) ||
-      idleMinutes < 1 ||
-      idleMinutes > 30000
-    )
-      throw Error(t('请输入有效正整数。', 'Enter a valid positive integer.'))
-    await save({ idleCompaction: { enabled: $('idle').checked, minContextTokens, idleMinutes } })
-  })
-for (const id of ['daily', 'rotateIdle', 'rotateTurns'])
-  $(id).onchange = guard(() =>
-    save({
-      rotation: {
-        daily: $('daily').checked,
-        idleMinutes: +$('rotateIdle').value,
-        turns: +$('rotateTurns').value
+    const timing = id === 'custom' || id === 'minutes'
+    try {
+      const next = { ...view.config.idleCompaction }
+      if (timing) next.idleMinutes = numberField(id, 1, 30000)
+      if (id === 'tokens') next.minContextTokens = numberField(id, 1, 100000) * 1000
+      if (id === 'idle') next.enabled = $('idle').checked
+      await save({ idleCompaction: next })
+    } finally {
+      const current = view.config.idleCompaction
+      if (timing) {
+        dirty.delete('custom')
+        showMinutes(current.idleMinutes)
+        $('custom').value = current.idleMinutes
       }
-    })
-  )
+      if (id === 'tokens') $('tokens').value = current.minContextTokens / 1000
+      $('idle').checked = current.enabled
+    }
+  })
+}
+for (const id of ['daily', 'rotateIdle', 'rotateTurns']) {
+  $(id).onchange = guard(async () => {
+    try {
+      await save({
+        rotation: {
+          daily: $('daily').checked,
+          idleMinutes: numberField('rotateIdle', 0, 30000),
+          turns: numberField('rotateTurns', 0, 30000)
+        }
+      })
+    } finally {
+      const rotation = view.config.rotation
+      $('daily').checked = rotation.daily
+      $('rotateIdle').value = rotation.idleMinutes
+      $('rotateTurns').value = rotation.turns
+    }
+  })
+}
 orca.plugin.on(
   'changed',
   guard(async () => render(await api('view')))

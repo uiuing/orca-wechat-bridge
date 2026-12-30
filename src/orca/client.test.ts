@@ -16,7 +16,7 @@ test('send receipt, timeout continuation, baseline and following desktop turn', 
     async (args) => {
       switch (args[1]) {
         case 'send':
-          assert.deepEqual(args.slice(2), ['orca_session_id:chat', 'same'])
+          assert.deepEqual(args.slice(2), ['--id', 'orca_session_id:chat', '--text=same'])
           return {
             status: 'accepted',
             receipt: {
@@ -81,7 +81,15 @@ test('journal correlation for same-text repeats, no old or shared answers', asyn
   ]) {
     const cli = new Orca(async (args) =>
       args[1] === 'send'
-        ? { status: 'accepted', receipt: { requestId: 'r', kind: 'chat', orcaSessionId: 'a' } }
+        ? {
+            status: 'accepted',
+            receipt: {
+              requestId: 'r',
+              kind: 'chat',
+              orcaSessionId: 'a',
+              chat: { sessionId: 'a', operationId: 'op' }
+            }
+          }
         : { requestId: 'r', ...verdict }
     )
     await assert.rejects(cli.send('a', 'x', s))
@@ -207,4 +215,168 @@ test('no shell, terminal launches, synchronous subprocesses, intervals or mail p
       await readFile(join('src', p), 'utf8'),
       /exec(?:File)?Sync|spawnSync|orchestration|setInterval|['"]terminal['"]|shell:\s*true/
     )
+})
+
+test('missing chat receipt is rejected before waiting and option-shaped user text stays unchanged', async () => {
+  for (const text of ['- task', '--now', '--help=article\nsecond line']) {
+    let read = 0
+    const cli = new Orca(
+      async (args) => {
+        if (args[1] === 'send') {
+          assert.deepEqual(args.slice(2), ['--id', 'orca_session_id:a', '--text=' + text])
+          return {
+            status: 'accepted',
+            receipt: {
+              kind: 'chat',
+              orcaSessionId: 'a',
+              requestId: 'r',
+              chat: { operationId: 'op', sessionId: 'a' }
+            }
+          }
+        }
+        if (args[1] === 'wait')
+          return { requestId: 'r', status: 'done', turn: 'own', outcome: 'success' }
+        return {
+          kind: 'chat',
+          orcaSessionId: 'a',
+          entries: read++ ? [entry('user', text), entry('assistant', 'answer')] : []
+        }
+      },
+      async () => ({ ok: false })
+    )
+    assert.equal((await cli.ask('a', text, s)).text, 'answer')
+  }
+  for (const chat of [undefined, {}, { operationId: 'op' }, { sessionId: 'a', operationId: '   ' }]) {
+    const cli = new Orca(async (args) => {
+      assert.equal(args[1], 'send')
+      return { status: 'accepted', receipt: { kind: 'chat', orcaSessionId: 'a', requestId: 'r', chat } }
+    })
+    await assert.rejects(cli.send('a', 'x', s), /send-refused/)
+  }
+})
+test('a permanently timed-out wait has a bounded total budget and never resubmits', async () => {
+  let waits = 0,
+    sends = 0
+  const cli = new Orca(async (args, signal) => {
+    if (args[1] === 'send') {
+      sends++
+      return {
+        status: 'accepted',
+        receipt: {
+          kind: 'chat',
+          orcaSessionId: 'a',
+          requestId: 'r',
+          chat: { operationId: 'op', sessionId: 'a' }
+        }
+      }
+    }
+    assert.notEqual(signal, s)
+    assert.ok(++waits <= 24)
+    return { requestId: 'r', status: 'timed_out' }
+  })
+  await assert.rejects(cli.send('a', 'x', s), /wait-timeout/)
+  assert.deepEqual([waits, sends], [24, 1])
+})
+test('rejects failed journal turns even with matching text; ignores non-message roles', () => {
+  const page: Page = {
+    working: false,
+    fence: 1,
+    items: [
+      { itemId: 'turn', body: { kind: 'turn', outcome: 'failure', userItemId: 'orca:op' } },
+      {
+        itemId: 'answer',
+        body: { ...entry('assistant', 'match'), blocks: [{ type: 'text', text: 'match' }] },
+        turnScope: { turnItemId: 'turn' }
+      }
+    ]
+  }
+  const after = [entry('user', 'input'), entry('assistant', 'match')]
+  assert.throws(() => extract([], after, 'input', 'op', page), /reply-unverified/)
+  const tool = { kind: 'tool', role: 'assistant', text: 'private' }
+  assert.equal(extract([], [...after, tool], 'input', 'op'), 'match')
+  assert.throws(() => extract([], [after[0], tool], 'input', 'op'))
+})
+test('off-page lifecycle and subsequent desktop turns use latestTurn or backfill by cursor', async () => {
+  for (const newest of [true, false]) {
+    let pages = 0
+    const row = { turnId: 'turn', userItemId: 'orca:op', outcome: 'success', state: 'completed' }
+    const tail: Page = {
+      working: false,
+      fence: 1,
+      epoch: 'e',
+      hasOlder: true,
+      window: { oldest: { epoch: 'e', sequence: 302 } },
+      latestTurn: {
+        itemId: newest ? 't' : 'other',
+        turn: { ...row, userItemId: newest ? 'orca:op' : 'orca:next' }
+      },
+      items: [
+        ...Array.from({ length: 99 }, (_, i) => ({ itemId: String(i), body: { kind: 'tool' } })),
+        {
+          itemId: 'a',
+          turnScope: { turnItemId: 't' },
+          body: { kind: 'message', role: 'assistant', blocks: [{ type: 'text', text: 'verified' }] }
+        }
+      ]
+    }
+    const cli = new Orca(
+      async () => ({
+        kind: 'chat',
+        orcaSessionId: 'chat',
+        limited: true,
+        entries: Array.from({ length: 100 }, () => entry('assistant', 'wrong'))
+      }),
+      async (method, params) => {
+        assert.equal(method, 'agentSession.history')
+        const p = params as { direction: string; limit: number; cursor?: { sequence: number } }
+        assert.ok(p.limit <= 200)
+        pages++
+        if (p.direction === 'tail') return { ok: true, page: tail }
+        assert.equal(p.direction, 'before')
+        if (p.cursor?.sequence === 302)
+          return {
+            ok: true,
+            page: {
+              epoch: 'e',
+              hasOlder: true,
+              window: { oldest: { epoch: 'e', sequence: 102 } },
+              items: []
+            }
+          }
+        assert.equal(p.cursor?.sequence, 102)
+        return {
+          ok: true,
+          page: { epoch: 'e', hasOlder: false, items: [{ itemId: 't', body: { kind: 'turn', ...row } }] }
+        }
+      }
+    )
+    cli.send = async () => ({ sessionId: 'chat', operationId: 'op' })
+    assert.equal((await cli.ask('chat', 'input', s)).text, 'verified')
+    assert.equal(pages, newest ? 1 : 3)
+  }
+})
+test('fallback model effort and zero fence; cleared default tier is verified as off', async () => {
+  const catalog = {
+    agents: ['codex'],
+    models: [
+      { id: 'm', efforts: [{ value: 'high' }], serviceTiers: [{ value: 'priority', label: 'Fast' }] }
+    ]
+  }
+  assert.deepEqual(choices(bot, catalog).options.effort, ['default', 'high'])
+  let cleared = false
+  const client = new Orca(
+    async () => assert.fail(),
+    async (_method, data) => {
+      const p = data as { envelope: { expectedRuntimeFence: number }; value: string }
+      assert.equal(p.envelope.expectedRuntimeFence, 0)
+      assert.equal(p.value, 'default')
+      cleared = true
+      return { ok: true }
+    }
+  )
+  client.session = async () => ({ model: 'm', serviceTier: cleared ? undefined : 'priority' })
+  client.catalog = async () => catalog
+  client.history = async () => ({ working: false, fence: 0, items: [] })
+  await client.set(bot, 'fast', 'off', s, 'chat')
+  assert.ok(cleared)
 })

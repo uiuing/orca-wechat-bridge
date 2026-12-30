@@ -31,9 +31,7 @@ if (values.help || (!values.text && !values.file?.length)) {
     const signal = AbortSignal.timeout(180000)
     if (values.text) await link.text(values.text, signal)
     for (const path of values.file ?? []) {
-      const bytes = await safeFile(path, dir).catch(() => {
-        throw Error('unsafe-file')
-      })
+      const bytes = await safeFile(path, dir)
       await link.send(await upload(link, path, bytes, signal), signal)
     }
     console.log(lang === 'zh' ? '已发送' : 'Sent')

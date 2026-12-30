@@ -55,26 +55,39 @@ function within(root: string, file: string) {
   return !isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep)
 }
 export async function safeFile(path: string, state: string, root = outbox()) {
+  try {
+    return await readOutboxFile(path, state, root)
+  } catch (e) {
+    if (e instanceof Error && e.message === '附件大小超限') throw e
+    throw Error('unsafe-file')
+  }
+}
+async function readOutboxFile(path: string, state: string, root: string) {
   const deny = () => {
     throw Error('unsafe-file')
   }
   if (
     !isAbsolute(path) ||
     !within(root, path) ||
-    path.split(/[\\/]/).some((seg) => seg.startsWith('.') || /[\u0000-\u001f]/.test(seg))
+    relative(root, path)
+      .split(/[\\/]/)
+      .some((seg) => seg.startsWith('.') || /[\u0000-\u001f]/.test(seg))
   )
     deny()
   const canonical = await realpath(path),
     allowed = await realpath(root)
   if (
     !within(allowed, canonical) ||
+    allowed.split(/[\\/]/).some((seg) => /^\.(ssh|aws|gnupg)$/i.test(seg)) ||
     within(await realpath(state), canonical) ||
     canonical !== join(allowed, relative(root, path))
   )
     deny()
   if (
     (await lstat(root)).isSymbolicLink() ||
-    canonical.split(/[\\/]/).some((seg) => seg.startsWith('.'))
+    relative(allowed, canonical)
+      .split(/[\\/]/)
+      .some((seg) => seg.startsWith('.'))
   )
     deny()
   if (
@@ -86,8 +99,8 @@ export async function safeFile(path: string, state: string, root = outbox()) {
   const fd = await open(canonical, fs.O_RDONLY | (fs.O_NOFOLLOW ?? 0) | (fs.O_NONBLOCK ?? 0))
   try {
     const stat = await fd.stat()
-    if (!stat.isFile() || stat.size > LIMIT || stat.nlink !== 1 || (await realpath(path)) !== canonical)
-      deny()
+    if (!stat.isFile() || stat.nlink !== 1 || (await realpath(path)) !== canonical) deny()
+    if (!stat.size || stat.size > LIMIT) throw Error('附件大小超限')
     const bytes = Buffer.alloc(stat.size)
     let offset = 0
     while (offset < bytes.length) {

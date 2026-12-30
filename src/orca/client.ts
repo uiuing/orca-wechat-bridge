@@ -1,5 +1,5 @@
 import { command, local, createIntent, optionIntent } from './transport.ts'
-import { extract, type Page, type Entry } from './turn.ts'
+import { extract, findTurn, journalAnswer, type Cursor, type Page, type Entry } from './turn.ts'
 
 export interface Bot {
   id: string
@@ -36,8 +36,10 @@ export interface SessionOptions {
   effort?: string
 }
 export function choices(bot: Bot, c: Catalog, session?: SessionOptions) {
-  const model = c.models.find((m) => (bot.launch?.model ? m.id === bot.launch.model : m.isDefault))
   const live = c.models.find((m) => m.id === session?.model)
+  const model = bot.launch?.model
+    ? c.models.find((m) => m.id === bot.launch?.model)
+    : (c.models.find((m) => m.isDefault) ?? live ?? c.models[0])
   const tier = live?.serviceTiers?.find(
     (t) => t.value === 'priority' || t.label.toLowerCase() === 'fast'
   )
@@ -52,7 +54,8 @@ export function choices(bot: Bot, c: Catalog, session?: SessionOptions) {
       : tier
         ? session?.serviceTier === tier.value
           ? 'on'
-          : session?.serviceTier === 'default'
+          : session?.serviceTier === 'default' ||
+              (session?.serviceTier === undefined && session?.fastMode !== true)
             ? 'off'
             : 'default'
         : session?.fastMode === true
@@ -126,7 +129,8 @@ export class Orca {
     if (field === 'fast') {
       if (!id) throw Error('no-chat')
       const page = await this.history(id, signal, 1)
-      if (page.working !== false || !page.fence) throw Error('busy')
+      if (page.working !== false) throw Error('busy')
+      if (!Number.isSafeInteger(page.fence) || page.fence < 0) throw Error('target-changed')
       const key = choice.tier ? 'serviceTier' : 'fastMode'
       const next = choice.tier ? (value === 'on' ? choice.tier : 'default') : String(value === 'on')
       const result = await this.rpc(
@@ -158,8 +162,12 @@ export class Orca {
     if (!chat) throw Error('create-unverified')
     return chat
   }
-  async history(id: string, s: AbortSignal, limit = 100): Promise<Page> {
-    const r = await this.rpc('agentSession.history', { sessionId: id, direction: 'tail', limit }, s)
+  async history(id: string, s: AbortSignal, limit = 100, cursor?: Cursor): Promise<Page> {
+    const r = await this.rpc(
+      'agentSession.history',
+      { sessionId: id, ...(cursor ? { direction: 'before', cursor } : { direction: 'tail' }), limit },
+      s
+    )
     if (!r.ok || !r.page) throw Error('history-unavailable')
     return r.page
   }
@@ -190,48 +198,78 @@ export class Orca {
     )
   }
   async send(id: string, payload: string, s: AbortSignal) {
-    const result = await this.run(['agent', 'send', 'orca_session_id:' + id, payload], s)
-    const r = result.receipt
-    if (result.status !== 'accepted' || r?.kind !== 'chat' || r.orcaSessionId !== id || !r.requestId)
+    const result = await this.run(
+      ['agent', 'send', '--id', 'orca_session_id:' + id, '--text=' + payload],
+      s
+    )
+    const receipt = result?.receipt
+    const chat = receipt?.chat
+    if (
+      result?.status !== 'accepted' ||
+      receipt?.kind !== 'chat' ||
+      receipt.orcaSessionId !== id ||
+      ![receipt.requestId, chat?.sessionId, chat?.operationId].every(
+        (v) => typeof v === 'string' && v.trim()
+      )
+    )
       throw Error('send-refused')
-    for (;;) {
-      const wait = await this.run(['agent', 'wait', r.requestId, '--timeout', '300'], s, 320000)
-      if (wait.requestId !== r.requestId || (wait.orcaSessionId && wait.orcaSessionId !== id))
+    // Cap both elapsed time and the number of timeout verdicts, even on a broken host.
+    const deadline = AbortSignal.timeout(2 * 60 * 60 * 1000)
+    const live = AbortSignal.any([s, deadline])
+    for (let attempts = 0; attempts < 24; attempts++) {
+      const wait = await this.run(
+        ['agent', 'wait', receipt.requestId, '--timeout', '300'],
+        live,
+        320000
+      ).catch((e) => {
+        if (deadline.aborted && !s.aborted) throw Error('wait-timeout')
+        throw e
+      })
+      if (wait.requestId !== receipt.requestId || (wait.orcaSessionId && wait.orcaSessionId !== id))
         throw Error('target-changed')
       if (wait.status === 'timed_out') continue
       if (wait.status !== 'done' || wait.outcome !== 'success') throw Error('turn-failed')
       if (wait.turn !== 'own') throw Error('shared-turn')
-      return r.chat as { sessionId: string; operationId: string }
+      return chat as { sessionId: string; operationId: string }
     }
+    throw Error('wait-timeout')
+  }
+  private async replyHistory(id: string, op: string, s: AbortSignal) {
+    const page = await this.history(id, s).catch(() => undefined)
+    if (!page) return
+    let cursor = page.window?.oldest
+    // Follow the host's before cursor if the target is no longer the newest turn.
+    for (let n = 0; page.hasOlder && cursor && n < 5 && !journalAnswer(page, op); n++) {
+      const older = await this.history(id, s, 200, cursor).catch(() => undefined)
+      if (!older || older.epoch !== page.epoch) break
+      page.items = [...older.items, ...page.items]
+      const next = older.window?.oldest
+      if (!older.hasOlder || !next || next.epoch !== cursor.epoch || next.sequence >= cursor.sequence)
+        break
+      cursor = next
+    }
+    return page
   }
   async ask(id: string, text: string, s: AbortSignal) {
-    const payload = text.startsWith('-') ? ' ' + text : text
     const prior = await this.read(id, s)
-    const receipt = await this.send(id, payload, s)
+    const receipt = await this.send(id, text, s)
     const [reply, page] = await Promise.all([
       this.read(id, s),
-      this.history(receipt.sessionId, s).catch(() => undefined)
+      this.replyHistory(receipt.sessionId, receipt.operationId, s)
     ])
     return {
-      text: extract(prior.entries, reply.entries, payload, receipt.operationId, page, reply.limited),
+      text: extract(prior.entries, reply.entries, text, receipt.operationId, page, reply.limited),
       page
     }
   }
   async compact(id: string, s: AbortSignal, guard?: (p: Page) => boolean) {
     const options = await this.options(id, s)
     if (!options.conversationCommands?.includes('compact')) throw Error('compact-unavailable')
-    if (!(await this.idle(id, s, guard))) throw Error('busy')
+    if (!(await this.idle(id, s, guard))) throw Error('compaction-busy')
     const r = await this.send(id, '/compact', s)
     const page = await this.history(r.sessionId, s, 20)
-    if (
-      !page.items.some(
-        (i) =>
-          i.body.kind === 'turn' &&
-          i.body.userItemId === 'orca:' + r.operationId &&
-          i.body.outcome === 'success' &&
-          (i.body as { turnId?: string }).turnId?.startsWith('compact:')
-      )
-    )
+    const turn = findTurn(page, r.operationId)
+    if (turn?.body.outcome !== 'success' || !turn.body.turnId?.startsWith('compact:'))
       throw Error('compact-unverified')
   }
 }

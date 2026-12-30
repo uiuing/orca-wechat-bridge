@@ -26,6 +26,7 @@ async function setup(fn: (r: Runtime) => Promise<void>) {
 test('timer rechecks desktop activity, latest usage, and working state', () =>
   setup(async (r) => {
     r.state.enabled = true
+    r.state.config.idleCompaction.enabled = true
     const profile = r.bridge.client
     let n = 0
     const page = (size: number, working: boolean, now: number): Page => ({

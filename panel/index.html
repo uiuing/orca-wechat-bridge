@@ -7,7 +7,7 @@
 <style>
 :root{
  --fg:var(--orca-foreground,#222); --bg:var(--orca-background,#fff);
- --secondary:var(--orca-muted-foreground); --line:var(--orca-border);
+ --secondary:var(--orca-muted-foreground,color-mix(in srgb,var(--fg) 65%,var(--bg))); --line:var(--orca-border,color-mix(in srgb,var(--fg) 13%,transparent));
  --fill:color-mix(in srgb,var(--fg) 6%,transparent); --action:var(--orca-primary,var(--fg))
 }
 *{box-sizing:border-box}
@@ -25,7 +25,7 @@ button.main{background:var(--action);color:var(--orca-primary-foreground,var(--b
 #language{width:auto;margin-right:auto;font-size:11px;background:transparent;color:var(--secondary)}
 .unit{display:flex;align-items:center;width:62%;background:var(--fill);border-radius:8px}.unit #tokens{flex:1;background:none}.unit b{padding-right:11px;color:var(--secondary)}
 
-.link{color:var(--action);background:none;padding:4px}.danger{color:var(--orca-destructive)}
+.link{color:var(--action);background:none;padding:4px}.danger{color:var(--orca-destructive,light-dark(#b42318,#ff8c85))}
 select,input[type=number],input[type=text]{width:62%;text-overflow:ellipsis}
 option{background:var(--bg);color:var(--fg)}
 textarea{resize:vertical;width:100%;font-size:12px;line-height:1.6;display:block;margin:6px 0}
@@ -70,24 +70,26 @@ input:checked{background:#22a561}input:checked::before{transform:translateX(13px
 </section>
 <details><summary>快捷别名</summary><p>每行一组，格式为「别名 = 机器人全名」。</p><textarea id="aliases" rows="3" aria-label="快捷别名"></textarea><button data-save="aliases">保存别名</button></details>
 <section>
- <label class="row"><h2>闲置自动压缩</h2><input type="checkbox" id="idle" checked></label>
- <div id="timing">
+ <label class="row"><h2>闲置自动压缩</h2><input type="checkbox" id="idle"></label>
+ <small id="idleOff">默认关闭，开启后仅在后台静默执行。</small>
+ <div id="timing" hidden>
  <label class="row">闲置时间<select id="minutes"><option value="30">30 分钟</option><option value="60" selected>1 小时</option><option value="120">2 小时</option><option value="240">4 小时</option><option value="360">6 小时</option><option value="720">12 小时</option><option value="1440">24 小时</option><option value="0">自定义</option></select></label>
- <label class="row" id="customRow" hidden>分钟<input type="number" id="custom" min="1" value="60"></label>
+ <label class="row" id="customRow" hidden>分钟<input type="number" id="custom" min="1" max="30000" value="60"></label>
  <label class="row">上下文超过<span class="unit"><input type="number" id="tokens" min="1" max="100000" step="1" value="250"><b>k</b></span></label>
  <small>两项都超过才压缩。读不到当前用量时跳过。</small>
  </div>
 </section>
 <section>
- <label class="row"><h2>微信回复风格</h2><input type="checkbox" id="prompt" checked></label>
+ <label class="row"><h2>微信回复风格</h2><input type="checkbox" id="prompt"></label>
+ <small id="promptOff">默认关闭，消息原文直接发送。</small>
  <details style="border:0;padding:3px 0 10px"><summary style="font-size:12px;font-weight:400;color:var(--action)">编辑提示词</summary>
  <textarea id="template" rows="8" maxlength="3000" aria-label="微信提示词"></textarea>
  <div class="buttons"><button data-save="template">保存提示词</button><button class="link" id="reset">恢复默认</button></div></details>
  <label class="row">整理 Markdown 排版<input id="format" type="checkbox" checked></label>
 </section>
 <details><summary>自动新建对话</summary><p>默认一直使用同一对话。填 0 表示关闭，下次收到消息时检查。</p>
- <label class="row">闲置分钟<input id="rotateIdle" type="number" min="0" value="0"></label>
- <label class="row">累计轮数<input id="rotateTurns" type="number" min="0" value="0"></label>
+ <label class="row">闲置分钟<input id="rotateIdle" type="number" min="0" max="30000" value="0"></label>
+ <label class="row">累计轮数<input id="rotateTurns" type="number" min="0" max="30000" value="0"></label>
  <label class="row">跨日重置<input id="daily" type="checkbox"></label>
 </details>
 <section><h2>最近活动</h2><ol id="logs"></ol><p id="empty">还没有收发记录。</p></section>

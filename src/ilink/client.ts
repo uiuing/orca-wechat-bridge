@@ -175,6 +175,27 @@ export function accepts(c: Credentials, m: Incoming) {
     (m.message_state === undefined || m.message_state === 2)
   )
 }
+export function* chunks(text: string) {
+  const chars = Array.from(text)
+  for (let start = 0; start < chars.length;) {
+    const limit = Math.min(start + 1800, chars.length)
+    let end = limit
+    if (limit < chars.length) {
+      let line = 0
+      for (let i = limit - 1; i >= start; i--) {
+        if (chars[i] !== '\n') continue
+        if (!line) line = i + 1
+        if (i > start && chars[i - 1] === '\n') {
+          line = i + 1
+          break
+        }
+      }
+      if (line) end = line
+    }
+    yield chars.slice(start, end).join('')
+    start = end
+  }
+}
 export class Link {
   credentials: Credentials
   constructor(c: Credentials) {
@@ -228,21 +249,37 @@ export class Link {
     remember?: (id: string, text: string) => void,
     context = this.credentials.context
   ) {
-    const chars = Array.from(text)
-    for (let i = 0; i < chars.length; i += 1800) {
-      const chunk = chars.slice(i, i + 1800).join('')
+    for (const chunk of chunks(text)) {
       const id = await this.send({ type: 1, text_item: { text: chunk } }, signal, context)
       if (id) remember?.(String(id), chunk)
     }
   }
-  typing(signal: AbortSignal, expired: () => void) {
+  private typingSession?: { count: number; stop: () => Promise<void> }
+  typing(signal: AbortSignal, expired: () => void, context = this.credentials.context) {
+    // iLink exposes one owner-level indicator. The last active turn cancels it.
+    const active = (this.typingSession ??= {
+      count: 0,
+      stop: this.beginTyping(signal, expired, context)
+    })
+    active.count++
+    let released = false
+    return async () => {
+      if (released) return
+      released = true
+      if (--active.count === 0) {
+        this.typingSession = undefined
+        await active.stop()
+      }
+    }
+  }
+  private beginTyping(signal: AbortSignal, expired: () => void, context?: string) {
     const stop = new AbortController(),
       live = AbortSignal.any([signal, stop.signal])
     const ilink_user_id = this.credentials.owner
     const task = (async () => {
       const { typing_ticket } = await this.post(
         'getconfig',
-        { ilink_user_id, context_token: this.credentials.context },
+        { ilink_user_id, context_token: context },
         live,
         5000
       )

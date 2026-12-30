@@ -39,7 +39,7 @@
     "statusBarItems": [
       {
         "id": "connection",
-        "text": "微信",
+        "text": "WeChat",
         "tooltip": "WeChat Bridge"
       }
     ]

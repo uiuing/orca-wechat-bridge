@@ -21,9 +21,9 @@ export async function receive(part: Part, dir: string, signal: AbortSignal) {
   if (!item) return
   const m = item.media
   if (!m || (!m.full_url && !m.encrypt_query_param)) throw Error('缺少附件链接')
-  const key = mediaKey(part.image_item?.aeskey ?? m.aes_key ?? '')
+  const key = mediaKey(part.image_item?.aeskey || m.aes_key || '')
   const url = cdnUrl(
-    m.full_url ?? CDN + '/download?encrypted_query_param=' + encodeURIComponent(m.encrypt_query_param!)
+    m.full_url || CDN + '/download?encrypted_query_param=' + encodeURIComponent(m.encrypt_query_param!)
   )
   const response = await fetch(url, {
     redirect: 'error',
@@ -71,7 +71,7 @@ export async function upload(
   )
   if (!ticket.upload_param && !ticket.upload_full_url) throw Error('缺少上传地址')
   const url = cdnUrl(
-    ticket.upload_full_url ??
+    ticket.upload_full_url ||
       CDN + '/upload?' + new URLSearchParams({ filekey, encrypted_query_param: ticket.upload_param! })
   )
   const res = await fetch(url, {

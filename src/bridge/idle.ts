@@ -1,5 +1,5 @@
 import type { activeContext } from '../orca/turn.ts'
-export const idleDefaults = { enabled: true, minContextTokens: 250000, idleMinutes: 60 }
+export const idleDefaults = { enabled: false, minContextTokens: 250000, idleMinutes: 60 }
 export interface Binding {
   id: string
   title: string
@@ -11,6 +11,7 @@ export interface Binding {
   promptHash: string
   usage: ReturnType<typeof activeContext>
   checked?: boolean
+  retryAt?: number
 }
 export function fresh(id: string, title: string, home = false): Binding {
   return {
@@ -26,7 +27,9 @@ export function fresh(id: string, title: string, home = false): Binding {
   }
 }
 export function deadline(b: Binding, c: typeof idleDefaults) {
-  return c.enabled && b.turns && !b.checked ? b.last + c.idleMinutes * 60000 + 1 : Infinity
+  return c.enabled && b.turns && !b.checked
+    ? Math.max(b.retryAt ?? 0, b.last + c.idleMinutes * 60000 + 1)
+    : Infinity
 }
 export function due(b: Binding, c: typeof idleDefaults, now: number) {
   return (
