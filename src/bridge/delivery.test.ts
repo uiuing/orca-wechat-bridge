@@ -1,11 +1,14 @@
 import { test } from 'orca/testing'
+import { mock } from 'node:test'
+import { getEventListeners } from 'node:events'
 import assert from 'node:assert/strict'
 import { mkdtemp, readFile, rm, mkdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { describe } from './config.ts'
-import { Inbound, windowFor, type Member } from './inbound.ts'
+import { Inbound, windowFor, type Input, type Member } from './inbound.ts'
+import { pauseMs } from './replies.ts'
 import { crypt } from '../ilink/media.ts'
 import { Runtime, enqueue } from './runtime.ts'
 import { fresh, deadline } from './idle.ts'
@@ -1462,3 +1465,181 @@ test('an oversized code block travels once as a generated document with the orig
       globalThis.fetch = fetch
     }
   }))
+
+test('Home chat delivers the last reply across mail and withholds unsafe shared turns', () =>
+  fixture(async (r, link, sent) => {
+    r.state.config.language = 'zh'
+    r.state.config.allowHome = true
+    r.state.config.progressUpdates.bots.Alpha = true
+    r.state.bindings.Alpha.home = true
+    const client = r.bridge.client
+    client.chats = async () => [{ id: 'Alpha', home: true, title: 'chat', closed: false, lastActivityAt: 1 }]
+    const entry = (role: string, text: string) => ({ kind: 'message', role, text })
+    const mail = entry('user', '──── From: Agent (status) ────\nSubject: Test\n\n[Agent mail. Status.]')
+    const final = entry('assistant', '最终答复')
+    const interim = entry('assistant', '正在查')
+    const cases = [
+      {
+        name: 'shared',
+        tail: [interim, entry('tool', 'run'), mail, mail, entry('tool', 'done'), final],
+        ok: true
+      },
+      { name: 'own', tail: [interim, mail, mail, final], ok: true },
+      { name: 'background', tail: [final], ok: true },
+      { name: 'desktop', tail: [interim, entry('user', '其他问题'), final] },
+      { name: 'silent', tail: [interim, mail, entry('assistant', 'NO_REPLY')] },
+      { name: 'empty', tail: [interim, mail, entry('assistant', '')] },
+      { name: 'missing', tail: [] }
+    ]
+    const transcript = Array.from({ length: 13 }, () => entry('assistant', 'previous'))
+    let current = cases[0]
+    const payloads: string[] = []
+    client.run = async (args) => {
+      if (args[1] === 'read') return { kind: 'chat', orcaSessionId: 'Alpha', entries: transcript.slice() }
+      if (args[1] === 'send') {
+        const payload = args.at(-1)!.slice('--text='.length)
+        payloads.push(payload)
+        current = cases[payloads.length - 1]
+        if (current.name === 'background') transcript.push(mail, interim)
+        transcript.push(entry('user', payload))
+        return {
+          status: 'accepted',
+          receipt: {
+            kind: 'chat',
+            orcaSessionId: 'Alpha',
+            requestId: current.name,
+            chat: { sessionId: 'Alpha', operationId: current.name }
+          }
+        }
+      }
+      transcript.push(...current.tail)
+      return {
+        requestId: current.name,
+        status: 'done',
+        outcome: 'success',
+        turn: current.name === 'own' ? 'own' : 'shared'
+      }
+    }
+    enqueue(
+      r.state,
+      cases.flatMap(({ name }) => [message(name), { ...message('/help'), message_id: 'cut-' + name }])
+    )
+    await feed(r, link)
+    await until(() => !r.state.pending.length)
+    assert.equal(payloads.length, cases.length)
+    if (process.platform !== 'win32') assert.match(payloads[0], /^\[WECHAT_PROGRESS ref=.*\]\nshared$/)
+    assert.deepEqual(
+      sent.filter((line) => !line.startsWith('context /help')),
+      cases.map(
+        ({ name, ok }) =>
+          'context ' + name + ' → ' + (ok ? '最终答复' : '本轮合并了其他输入，请在 Orca 查看。')
+      )
+    )
+  }))
+
+test('pacing is bounded and skips urgent messages and acknowledgments', () => {
+  const casual = pauseMs('天气如何', '有太阳', '出门走走吧')
+  assert.ok(casual >= 450 && casual <= 1500)
+  assert.equal(pauseMs('今天呢', '晴'.repeat(500), '可以出门'), 1500)
+  for (const request of ['检查部署', 'build report']) {
+    const work = pauseMs(request, '第一条', '第二条')
+    assert.ok(work > 0 && work <= 300)
+  }
+  assert.equal(pauseMs('紧急', '第一条', '第二条'), 0)
+  assert.equal(pauseMs('asap', 'one', 'two'), 0)
+  assert.equal(pauseMs('你好', '收到。', '再见'), 0)
+  assert.equal(pauseMs('test', 'one', 'OK!'), 0)
+})
+
+test('pauses release timers and abort listeners on timeout, sealing and cancellation', async () => {
+  const lane = new Inbound('Alpha')
+  const stop = new AbortController()
+  const s = stop.signal
+  await lane.pause(1, s)
+  assert.equal(getEventListeners(s, 'abort').length, 0)
+  const gap = lane.pause(60_000, s)
+  assert.equal(getEventListeners(s, 'abort').length, 1)
+  lane.seal()
+  await gap
+  await lane.pause(60_000, s)
+  assert.equal(getEventListeners(s, 'abort').length, 0)
+  const cancelled = new Inbound('Alpha').pause(60_000, s)
+  stop.abort()
+  await assert.rejects(cancelled, { name: 'AbortError' })
+  assert.equal(getEventListeners(s, 'abort').length, 0)
+})
+
+test('single messages, acknowledgments, urgent replies and wire chunks bypass pacing', () =>
+  fixture(async (r, link, sent) => {
+    const spy = mock.method(Inbound.prototype, 'pause', async () => {})
+    const split = '\n[WECHAT_SPLIT]\n'
+    const long = '字'.repeat(1801)
+    try {
+      r.bridge.client.ask = async (_, text) => ({
+        text: text === '确认' ? '收到' + split + '完成' : text === '紧急' ? '一' + split + '二' : text,
+        page: undefined
+      })
+      for (const text of ['一\n\n二', '确认', '紧急', long])
+        await r.bridge.handle(link, message(text), signal)
+      assert.equal(spy.mock.callCount(), 0)
+      assert.equal(sent.length, 7)
+      const multi = ['一', '二', '三'].join(split)
+      await r.bridge.handle(link, message(multi), signal)
+      assert.equal(spy.mock.callCount(), 2)
+      const longReply = '甲'.repeat(160) + '\n\n' + '乙'.repeat(160)
+      await r.bridge.handle(link, message(longReply), signal)
+      assert.equal(spy.mock.callCount(), 3)
+    } finally {
+      spy.mock.restore()
+    }
+  }))
+
+for (const action of ['arrival', 'drain', 'stop', 'expired'] as const)
+  test('interrupting a gap preserves FIFO or the uncertain claim on ' + action, () =>
+    fixture(async (r, link, sent) => {
+      const pause = Inbound.prototype.pause
+      // Age incoming batches past their quiet window without advancing the delivery timer.
+      const add = Inbound.prototype.add
+      const clock = mock.method(Inbound.prototype, 'add', function (this: Inbound, item: Input) {
+        return add.call(this, { ...item, at: item.at - 3000 })
+      })
+      const spy = mock.method(
+        Inbound.prototype,
+        'pause',
+        function (this: Inbound, ms: number, s: AbortSignal) {
+          assert.ok(ms > 0)
+          return pause.call(this, 60_000, s)
+        }
+      )
+      try {
+        r.bridge.client.ask = async (_, text) => ({
+          text: text === 'hello' ? '一\n[WECHAT_SPLIT]\n二\n[WECHAT_SPLIT]\n三' : '新回复',
+          page: undefined
+        })
+        const push = await feed(r, link)
+        await push(message('hello'))
+        await until(() => spy.mock.callCount() === 1)
+        assert.deepEqual(sent, ['context hello → 一'])
+        if (action === 'arrival') await push(message('follow'))
+        if (action === 'drain') await r.stop(true)
+        if (action === 'stop' || action === 'expired') {
+          if (action === 'expired') r.expire()
+          await r.stop()
+          assert.deepEqual(sent, ['context hello → 一'])
+          assert.deepEqual(r.state.seen, [])
+          assert.equal(r.state.pending[0]?.started, true)
+          return
+        }
+        await until(() => !r.state.pending.length)
+        assert.deepEqual(sent, [
+          'context hello → 一',
+          'context hello → 二',
+          'context hello → 三',
+          ...(action === 'arrival' ? ['context follow → 新回复'] : [])
+        ])
+      } finally {
+        spy.mock.restore()
+        clock.mock.restore()
+      }
+    })
+  )

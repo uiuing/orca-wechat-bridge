@@ -213,3 +213,13 @@ test('hard paragraph breaks trim only the displayed newline suffix and keep chun
   // An explicit second section keeps the first section on the hard-limit path.
   assert.deepEqual(texts(body + cut + 'last'), [head, tail, 'last'])
 })
+
+test('explicit breaks take priority even in short replies and at 320 code points', () => {
+  for (const first of ['一句', '🐋'.repeat(159)]) {
+    const last = '字'.repeat(159)
+    for (const clean of [true, false]) {
+      assert.deepEqual(texts(first + cut + last, clean), [first, last])
+      assert.deepEqual(texts(first + '\n\n' + last, clean), [first + '\n\n' + last])
+    }
+  }
+})

@@ -57,7 +57,7 @@ test('send receipt, timeout continuation, baseline and following desktop turn', 
   assert.equal((await client.ask('chat', 'same', s)).text, 'answer')
   assert.equal(waits, 2)
 })
-test('journal correlation for same-text repeats, no old or shared answers', async () => {
+test('journal correlation for repeats rejects old answers and unsuccessful waits', async () => {
   const page: Page = {
     fence: 1,
     working: false,
@@ -74,7 +74,6 @@ test('journal correlation for same-text repeats, no old or shared answers', asyn
   assert.throws(() => extract(previous, previous, 'same', 'op'))
   assert.throws(() => extract([], previous, 'missing', 'op'))
   for (const verdict of [
-    { status: 'done', turn: 'shared', outcome: 'success' },
     { status: 'done', turn: 'own', outcome: 'failure' },
     { status: 'fenced' },
     { status: 'unproven' }
@@ -204,6 +203,8 @@ test('manual compaction checks capability, state and a command turn receipt', as
   await assert.rejects(cli.compact('test', s, () => false))
   await cli.compact('test', s)
   assert.equal(sends, 1)
+  cli.send = async () => ({ sessionId: 'test', operationId: 'op', shared: true })
+  await assert.rejects(cli.compact('test', s), /shared-turn/)
 })
 test('no shell, terminal launches, synchronous subprocesses, intervals or mail polling', async () => {
   const paths = (await readdir('src', { recursive: true })).filter(
@@ -588,4 +589,101 @@ test('steering waits for attributed placement before admitting a later burst', a
     if (stage === 'turn_running') await assert.rejects(attempt.verdict, /reply-unverified/)
     else assert.deepEqual(await attempt.verdict, { kind: 'retry' })
   }
+})
+
+test('a shared reply needs a unique opener, every steer and a fresh final after internal input', () => {
+  const mail = entry('user', '──── From: Agent (status) ────\nSubject: Work\n\n[Agent mail. Update.]')
+  const event = entry('user', '[Orca event: Timer · fired]\nDetails')
+  const open = entry('user', 'start')
+  const follow = entry('user', 'follow')
+  const interim = entry('assistant', 'interim')
+  const final = entry('assistant', 'final')
+  const rows = [open, interim, mail, follow, event, mail, final]
+  const check = (tail: typeof rows, joined: string[] = []) =>
+    extract(previous, [...previous, ...tail], 'start', 'op', undefined, false, joined, true)
+  assert.equal(check(rows, ['follow']), 'final')
+  assert.equal(check([mail, interim, open, final]), 'final')
+  assert.equal(check([event, open, final]), 'final')
+  for (const tail of [
+    [final],
+    [open, open, final],
+    [{ ...open, shortened: true }, final],
+    [open, interim, mail],
+    [open, interim, event, entry('assistant', '  ')],
+    [open, interim, entry('assistant', ' NO_REPLY\n')],
+    [open, { ...final, shortened: true }],
+    [open, entry('user', '──── From: Demo ────\nplain text'), final],
+    [open, entry('user', 'quoted\n' + mail.text), final],
+    [open, entry('user', '[Orca event: broken'), final],
+    [open, { ...mail, from: { kind: 'user' } }, final],
+    [open, { ...mail, shortened: true }, final],
+    [open, interim, entry('user', 'desktop'), final]
+  ])
+    assert.throws(() => check(tail), /shared-turn/)
+  assert.throws(() => check(rows), /shared-turn/)
+  assert.throws(() => check([open, interim, mail, final], ['follow']), /shared-turn/)
+  assert.throws(() => check([...rows, follow, final], ['follow']), /shared-turn/)
+  assert.throws(() => check([open, entry('user', 'desktop'), follow, final], ['follow']), /shared-turn/)
+  assert.throws(() => check([open, interim, follow], ['follow']), /shared-turn/)
+})
+
+test('journal and transcript cannot override conflicting shared input or a missing final', () => {
+  const open = entry('user', 'start')
+  const interim = entry('assistant', 'interim')
+  const mail = entry('user', '──── From: Agent ────\n[Agent mail. Update.]')
+  const final = entry('assistant', 'final')
+  const desktop = entry('user', 'desktop')
+  const rows = [open, interim, mail, final]
+  const page = (messages: typeof rows): Page => ({
+    working: false,
+    fence: 1,
+    items: [
+      { itemId: 'turn', body: { kind: 'turn', userItemId: 'orca:op', outcome: 'success' } },
+      ...messages.map(({ role, text }, i) => ({
+        itemId: i ? String(i) : 'orca:op',
+        turnScope: { turnItemId: 'turn' },
+        body: { kind: 'message', role, blocks: [{ type: 'text', text }] }
+      }))
+    ]
+  })
+  const verify = (journal: typeof rows, transcript = rows) =>
+    extract([], transcript, 'start', 'op', page(journal), false, [], true)
+  assert.equal(verify(rows), 'final')
+  assert.equal(extract([], [], 'start', 'op', page(rows)), 'final')
+  assert.throws(() => verify(rows, []), /shared-turn/)
+  assert.throws(() => verify(rows, [open, desktop, final]), /shared-turn/)
+  assert.throws(() => verify([open, interim, desktop, final]), /shared-turn/)
+  assert.throws(() => verify([open, interim, mail]), /shared-turn/)
+  assert.throws(() => verify([open, interim]), /shared-turn/)
+  assert.throws(() => verify([entry('user', 'different'), final]), /shared-turn/)
+  assert.throws(() => verify([open, final, entry('assistant', 'NO_REPLY')]), /shared-turn/)
+  assert.throws(() => extract([], rows, 'start', 'op', page([open, desktop, final])), /shared-turn/)
+})
+
+test('a folded journal item identifies its own position within a background turn', () => {
+  const mail = entry('user', '──── From: Agent ────\n[Agent mail. Update.]')
+  const rows = [
+    mail,
+    entry('assistant', 'background'),
+    entry('user', 'start'),
+    mail,
+    entry('user', 'follow'),
+    entry('assistant', 'final')
+  ]
+  const page: Page = {
+    working: false,
+    fence: 2,
+    items: [
+      { itemId: 't', body: { kind: 'turn', userItemId: 'orca:background', outcome: 'success' } },
+      ...rows.map((body, index) => ({
+        itemId: index === 2 ? 'orca:op' : String(index),
+        turnScope: { turnItemId: 't' },
+        body
+      }))
+    ]
+  }
+  const read = () => extract([mail], rows, 'start', 'op', page, false, ['follow'], true)
+  assert.equal(read(), 'final')
+  page.items[0].body.outcome = 'failure'
+  assert.throws(read, /shared-turn/)
 })

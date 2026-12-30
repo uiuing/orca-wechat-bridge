@@ -1,6 +1,6 @@
 import { chunks, lengthOf, linesOf, textLimit } from '../ilink/text.ts'
 
-export type ReplyPart = { text: string } | { file: string } | { document: string }
+export type ReplyPart = { text: string; continued?: true } | { file: string } | { document: string }
 export type Row = string | { file: string } | { split: true }
 
 // Keep offsets for slicing the original string and code-point counts for
@@ -106,14 +106,32 @@ export function plan(rows: Row[], body: string): ReplyPart[] {
     if ('file' in run) parts.push(run)
     else
       for (const group of run.groups ?? [run.text]) {
+        let continued = false
         for (const part of chunks(group, true)) {
           if (!part.trim()) continue
           // The transport keeps separators for lossless reassembly. A
           // message boundary already supplies the visible line break.
           if (lengthOf(part) > textLimit) parts.push({ document: part })
-          else parts.push({ text: part.replace(/(?:\n[ \t]*)+$/, '') })
+          else {
+            const text = part.replace(/(?:\n[ \t]*)+$/, '')
+            parts.push(continued ? { text, continued: true } : { text })
+          }
+          continued = true
         }
       }
   }
   return parts
+}
+
+// Only deliberate text groups are paced. Transport chunks never get a gap.
+export function pauseMs(request: string, previous: string, next: string) {
+  const context = [request, previous, next].join('\n')
+  if (/紧急|急用|赶紧|马上|立刻|立即|尽快|救命|\b(?:urgent(?:ly)?|asap)\b/i.test(context)) return 0
+  const ack =
+    /^(?:已?收到|好的?|可以|明白|已?确认|没问题|知道了|ok(?:ay)?|got it|confirmed)(?:[呀啊啦的！!。,.，\s]|$)/i
+  if (ack.test(previous.trim()) || ack.test(next.trim())) return 0
+  const work =
+    /检查|修复|部署|进度|任务|报告|结论|测试|文件|方案|命令|代码|会议|日程|订单|预算|数据|https?:|`|\n[-•]|\d+\. |\b(?:deploy|build|test|report|code|api|config|meeting)\b/i
+  const length = lengthOf(previous)
+  return work.test(context) ? Math.min(300, 80 + length * 2) : Math.min(1500, 450 + length * 12)
 }

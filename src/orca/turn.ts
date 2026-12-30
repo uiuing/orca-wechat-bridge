@@ -3,6 +3,7 @@ export interface Entry {
   role?: string
   text?: string
   shortened?: boolean
+  from?: { kind?: string }
 }
 export type Cursor = { epoch: string; sequence: number }
 interface TurnRef {
@@ -59,23 +60,77 @@ export function findTurn(page: Page, operation: string) {
   if (latest?.itemId && latest.turn.userItemId === userItemId)
     return { itemId: latest.itemId, body: latest.turn }
 }
-export function journalAnswer(page: Page, operation: string) {
-  const turn = findTurn(page, operation)
-  if (!turn) return
-  if (turn.body.outcome !== 'success') throw Error('reply-unverified')
-  for (let i = page.items.length - 1; i >= 0; i--) {
-    const row = page.items[i]
-    if (row.turnScope?.turnItemId !== turn.itemId || row.body.kind !== 'message') continue
-    // Do not cross a later user insertion to return a pre-steer interim reply.
-    if (row.body.role === 'user') return
-    if (row.body.role !== 'assistant') continue
-    const text = row.body.blocks
-      ?.filter((b) => b.type === 'text')
-      .map((b) => b.text)
-      .join('')
-    if (text) return text
-  }
+function internal(entry: Entry) {
+  if (entry.shortened || !entry.text) return false
+  if (entry.from?.kind === 'user' || entry.from?.kind === 'human') return false
+  const text = entry.text
+  if (/^\[Orca event: [^\]\r\n]+\](?:\r?\n|$)/.test(text)) return true
+  return (
+    /^──── From: [^\r\n]+ ────\r?\n/.test(text) &&
+    /(?:^|\n)\[Agent mail(?:[. :][^\r\n]*)?\](?:\r?\n|$)/.test(text)
+  )
 }
+
+// User rows (including internal mail) invalidate any preceding interim text.
+// Only a plain owned transcript can use a later desktop turn as its boundary.
+function finalAfter(entries: Entry[], joined: string[], allowNext = false) {
+  let index = 0
+  let reply: Entry | undefined
+  for (const entry of entries) {
+    if (entry.kind === 'error') throw Error('reply-unverified')
+    if (entry.kind !== 'message') continue
+    if (entry.role === 'assistant') reply = entry
+    if (entry.role !== 'user') continue
+    if (index < joined.length && !entry.shortened && entry.text === joined[index]) index++
+    else if (!internal(entry)) {
+      if (index < joined.length) throw Error('reply-unverified')
+      if (allowNext && reply) break
+      throw Error('shared-turn')
+    }
+    allowNext = false
+    reply = undefined
+  }
+  if (index !== joined.length || !reply?.text?.trim() || reply.shortened || reply.text.trim() === 'NO_REPLY')
+    throw Error('reply-unverified')
+  return reply.text
+}
+
+// A folded send can have its own message key but share another opener's turn.
+export function replyScope(page: Page, operation: string) {
+  const turn = findTurn(page, operation)
+  if (turn) return turn.itemId
+  return page.items.find((row) => row.itemId === 'orca:' + operation)?.turnScope?.turnItemId
+}
+
+function journalAnswer(page: Page, operation: string, payload: string, joined: string[]) {
+  const id = 'orca:' + operation
+  const scope = replyScope(page, operation)
+  if (!scope) return
+  const lifecycle =
+    page.items.find((row) => row.itemId === scope && row.body.kind === 'turn')?.body ??
+    (page.latestTurn?.itemId === scope ? page.latestTurn.turn : undefined)
+  if (lifecycle && lifecycle.outcome !== 'success') throw Error('reply-unverified')
+  const rows = page.items.filter((row) => row.turnScope?.turnItemId === scope && row.body.kind === 'message')
+  if (!rows.length) return
+  const entries = rows.map(({ body }) => ({
+    ...body,
+    text:
+      body.blocks
+        ?.filter((b) => b.type === 'text')
+        .map((b) => b.text)
+        .join('') ?? body.text
+  }))
+  const start = rows.findIndex((row) => row.itemId === id)
+  if (start >= 0) {
+    const opener = entries[start]
+    if (opener.role !== 'user' || opener.shortened || opener.text !== payload) throw Error('reply-unverified')
+    return finalAfter(entries.slice(start + 1), joined)
+  }
+  // Some hosts include the opener in scope under a different item key.
+  if (entries[0]?.role === 'user' && entries[0].text === payload) entries.shift()
+  return finalAfter(entries, joined)
+}
+
 function same(a: Entry, b: Entry) {
   return a.kind === b.kind && a.role === b.role && a.text === b.text
 }
@@ -86,31 +141,26 @@ export function extract(
   operation: string,
   page?: Page,
   limited = false,
-  joined: string[] = []
+  joined: string[] = [],
+  shared = false
 ) {
-  // The journal connects queued messages to a turn even when identical text
-  // already appeared or another user sent a message before the post-read.
-  const answer = page && journalAnswer(page, operation)
-  if (answer) return answer
-  let overlap = Math.min(before.length, after.length)
-  while (overlap && !before.slice(-overlap).every((e, i) => same(e, after[i]))) overlap--
-  if ((before.length && !overlap) || (limited && !overlap)) throw Error('reply-unverified')
-  const fresh = after.slice(overlap)
-  const anchors = fresh.flatMap((e, i) =>
-    e.kind === 'message' && e.role === 'user' && e.text === payload && !e.shortened ? [i] : []
-  )
-  if (anchors.length !== 1) throw Error('reply-unverified')
-  // Transcript fallback must pass every confirmed steer in order. Never
-  // mistake an interim assistant message for the answer before a steer.
-  let tail = fresh.slice(anchors[0] + 1)
-  for (const text of joined) {
-    const index = tail.findIndex((e) => e.kind === 'message' && e.role === 'user')
-    if (index < 0 || tail[index].shortened || tail[index].text !== text) throw Error('reply-unverified')
-    tail = tail.slice(index + 1)
+  try {
+    const answer = page && journalAnswer(page, operation, payload, joined)
+    if (answer && !shared) return answer
+    let overlap = Math.min(before.length, after.length)
+    while (overlap && !before.slice(-overlap).every((e, i) => same(e, after[i]))) overlap--
+    if ((before.length || limited) && !overlap) throw Error('reply-unverified')
+    const fresh = after.slice(overlap)
+    const anchors = fresh.flatMap((e, i) =>
+      e.kind === 'message' && e.role === 'user' && e.text === payload && !e.shortened ? [i] : []
+    )
+    if (anchors.length !== 1) throw Error('reply-unverified')
+    const tail = fresh.slice(anchors[0] + 1)
+    const final = finalAfter(tail, joined, !shared && !joined.length)
+    if (answer && answer !== final) throw Error('reply-unverified')
+    return final
+  } catch (error) {
+    if (shared) throw Error('shared-turn')
+    throw error
   }
-  const next = tail.findIndex((e) => e.kind === 'message' && e.role === 'user')
-  const turn = next < 0 ? tail : tail.slice(0, next)
-  const reply = turn.filter((e) => e.kind === 'message' && e.role === 'assistant' && e.text).at(-1)
-  if (!reply || reply.shortened || turn.some((e) => e.kind === 'error')) throw Error('reply-unverified')
-  return reply.text!
 }

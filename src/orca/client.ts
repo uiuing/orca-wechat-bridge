@@ -1,6 +1,6 @@
 import { command, local, createIntent, optionIntent } from './transport.ts'
 import { setTimeout as delay } from 'node:timers/promises'
-import { extract, findTurn, journalAnswer, type Cursor, type Page, type Entry } from './turn.ts'
+import { extract, findTurn, replyScope, type Cursor, type Page, type Entry } from './turn.ts'
 
 export interface Bot {
   id: string
@@ -110,6 +110,7 @@ export interface RunningTurn {
 export type Answer = { text: string; page: Page | undefined }
 export type Steering = { kind: 'retry' | 'shared' } | { kind: 'own'; answer: Answer }
 type Receipt = { sessionId: string; operationId: string; requestId: string }
+type Completed = Pick<Receipt, 'operationId' | 'sessionId'> & { shared?: boolean }
 export class Orca {
   run: typeof command
   rpc: typeof local
@@ -332,7 +333,7 @@ export class Orca {
     s: AbortSignal,
     observer?: TurnObserver,
     running?: RunningTurn
-  ) {
+  ): Promise<Completed> {
     const receipt = await this.submit(id, payload, s)
     if (receipt.sessionId !== id && (observer || running)) {
       void observer?.close()
@@ -341,9 +342,13 @@ export class Orca {
     observer?.accepted(receipt.operationId)
     running?.accepted(receipt.operationId)
     const verdict = await this.wait(id, receipt, s)
-    if (verdict === 'shared') throw Error('shared-turn')
-    if (verdict !== 'own') throw Error('turn-failed')
-    return { sessionId: receipt.sessionId, operationId: receipt.operationId }
+    if (verdict === 'retry') throw Error('turn-failed')
+    if (verdict === 'shared' && receipt.sessionId !== id) throw Error('target-changed')
+    return {
+      sessionId: receipt.sessionId,
+      operationId: receipt.operationId,
+      shared: verdict === 'shared'
+    }
   }
   // Later bursts may steer after the host confirms a running turn and
   // another history check still identifies our opener.
@@ -394,7 +399,18 @@ export class Orca {
     if (!page) return
     let cursor = page.window?.oldest
     // Follow the host's before cursor if the target is no longer the newest turn.
-    for (let n = 0; page.hasOlder && cursor && n < 5 && !journalAnswer(page, op); n++) {
+    for (let n = 0; page.hasOlder && cursor && n < 5; n++) {
+      const scope = replyScope(page, op)
+      if (
+        scope &&
+        page.items.some(
+          (row) =>
+            row.turnScope?.turnItemId === scope &&
+            row.body.kind === 'message' &&
+            row.body.role === 'assistant'
+        )
+      )
+        break
       const older = await this.history(id, s, 200, cursor).catch(() => undefined)
       if (!older || older.epoch !== page.epoch) break
       page.items = [...older.items, ...page.items]
@@ -416,7 +432,7 @@ export class Orca {
     id: string,
     text: string,
     prior: Entry[],
-    receipt: Pick<Receipt, 'operationId' | 'sessionId'>,
+    receipt: Completed,
     s: AbortSignal,
     joined?: string[]
   ) {
@@ -425,7 +441,16 @@ export class Orca {
       this.replyHistory(receipt.sessionId, receipt.operationId, s)
     ])
     return {
-      text: extract(prior, reply.entries, text, receipt.operationId, page, reply.limited, joined),
+      text: extract(
+        prior,
+        reply.entries,
+        text,
+        receipt.operationId,
+        page,
+        reply.limited,
+        joined,
+        receipt.shared
+      ),
       page
     }
   }
@@ -434,6 +459,7 @@ export class Orca {
     if (!options.conversationCommands?.includes('compact')) throw Error('compact-unavailable')
     if (!(await this.idle(id, s, guard))) throw Error('compaction-busy')
     const r = await this.send(id, '/compact', s)
+    if (r.shared) throw Error('shared-turn')
     const page = await this.history(r.sessionId, s, 20)
     const turn = findTurn(page, r.operationId)
     if (turn?.body.outcome !== 'success' || !turn.body.turnId?.startsWith('compact:'))

@@ -6,6 +6,7 @@ import { receive, upload } from '../ilink/media.ts'
 import type { Bridge } from './bridge.ts'
 import { safeFile, privateDir } from './files.ts'
 import { outbound } from './format.ts'
+import { pauseMs } from './replies.ts'
 import type { Binding } from './idle.ts'
 import { describe } from './config.ts'
 import { interrupted, type Inbound, type Member } from './inbound.ts'
@@ -88,6 +89,7 @@ async function reply(
   answer: Answer,
   batch: Member[],
   s: AbortSignal,
+  lane?: Inbound,
   progress?: { files: ReadonlySet<string>; texts: ReadonlySet<string> }
 ) {
   s.throwIfAborted()
@@ -102,13 +104,23 @@ async function reply(
   const { parts } = outbound(answer.text, bridge.cfg.formatOutboundMarkdown, progress?.files)
   const ctx = context(batch)
   let document = 0
+  let previous: string | undefined
   for (const [index, part] of parts.entries()) {
     s.throwIfAborted()
     if ('text' in part) {
       if (!index && progress?.texts.has(part.text.trim())) continue
+      if (lane && previous && !part.continued) {
+        const ms = pauseMs(input(batch), previous, part.text)
+        if (ms) await lane.pause(ms, s)
+        s.throwIfAborted()
+        if (bridge.state.bindings[bot.id] !== b || (b.home && !bridge.cfg.allowHome))
+          throw Error('target-changed')
+      }
       await link.text(part.text, s, (id, t) => bridge.remember(id, t), ctx)
+      previous = part.text
       continue
     }
+    previous = undefined
     // An indivisible token over the wire limit comes only from this
     // answer's text. Paths supplied by the agent always pass safeFile.
     const file = 'file' in part ? part.file : 'reply-' + ++document + '.txt'
@@ -292,7 +304,8 @@ export async function deliver(
     const original = [...batch, ...active.shared]
     if (answer) {
       try {
-        await reply(bridge, link, bot, b, answer, original, s, turn)
+        const available = active.separate.length ? undefined : lane
+        await reply(bridge, link, bot, b, answer, original, s, available, turn)
       } catch (e) {
         checkInterruption(s, e)
         error = e
@@ -305,7 +318,8 @@ export async function deliver(
         continue
       }
       try {
-        await reply(bridge, link, bot, b, independent.answer, independent.batch, s)
+        const available = independent === active.separate.at(-1) ? lane : undefined
+        await reply(bridge, link, bot, b, independent.answer, independent.batch, s, available)
         completed.push({ members: independent.batch })
       } catch (e) {
         checkInterruption(s, e)

@@ -84,6 +84,27 @@ export class Inbound {
   interrupt() {
     this.wake?.()
   }
+  // Steering has settled by final delivery, so the lane has a single waiter.
+  // An arrival ends the pause, never the pending send or its durable claim.
+  async pause(ms: number, signal: AbortSignal) {
+    signal.throwIfAborted()
+    if (!ms || this.sealed || this.pending.length) return
+    await this.wait(ms, signal)
+    signal.throwIfAborted()
+  }
+  private wait(ms: number | undefined, signal: AbortSignal) {
+    return new Promise<void>((resolve) => {
+      const wake = () => {
+        clearTimeout(timer)
+        signal.removeEventListener('abort', wake)
+        this.wake = undefined
+        resolve()
+      }
+      const timer = ms === undefined ? undefined : setTimeout(wake, ms)
+      signal.addEventListener('abort', wake, { once: true })
+      this.wake = wake
+    })
+  }
   // The turn may end while waiting for the next quiet window. Leave its
   // unclaimed tail in place for the next ordinary dispatch.
   async take(signal: AbortSignal, steering?: () => boolean) {
@@ -96,17 +117,7 @@ export class Inbound {
         ms = until - Date.now()
         if (this.sealed || ms <= 0) return this.pending.splice(0, count)
       } else if (this.sealed || !steering) return []
-      await new Promise<void>((resolve) => {
-        const wake = () => {
-          clearTimeout(timer)
-          signal.removeEventListener('abort', wake)
-          this.wake = undefined
-          resolve()
-        }
-        const timer = ms === undefined ? undefined : setTimeout(wake, ms)
-        signal.addEventListener('abort', wake, { once: true })
-        this.wake = wake
-      })
+      await this.wait(ms, signal)
     }
   }
   finish(batch: Member[], error?: unknown) {

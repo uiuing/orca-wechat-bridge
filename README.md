@@ -49,13 +49,15 @@ Agent, model and effort update the bot’s **global Orca defaults**, including o
 
 The bridge groups consecutive messages to one bot in receive order. It waits for 500 ms of quiet after text or 800 ms after media alone, up to 2.5 seconds from the first message. A slash command or a change of destination ends the current group. Read commands and messages to another bot leave running turns open to later follow-ups. Write commands and unrecognized slash commands close follow-ups for their bot. Changing the default with `/use` closes them for the old and new defaults. **Finish current & stop** skips the delay. **Stop** keeps unclaimed messages for the next start.
 
-During a bridge turn, the worker collects follow-ups for 500 ms and tries `agent send --now` after saving attachments. A confirmed bridge follow-up shares one final reply using the latest valid reply context. If the opening send itself joins an external turn, the bridge asks you to check Orca. A separate turn gets its own reply. If a later join cannot be attributed safely, the bridge withholds the affected reply and asks you to check Orca.
+During a bridge turn, the worker collects follow-ups for 500 ms and tries `agent send --now` after saving attachments. A confirmed bridge follow-up shares one final reply using the latest valid reply context. When a WeChat message shares a turn with Orca agent mail or system events, the bridge verifies the message and its final reply. Later desktop input or an ambiguous shared reply prompts you to check Orca. A separate turn gets its own reply. If a later join cannot be attributed safely, the bridge withholds the affected reply and asks you to check Orca.
 
 A refused or unproven follow-up returns to the queue unless Orca already confirmed placement in a running turn. After that confirmation, conflicting receipts prompt a notice. Retrying an unproven send can repeat work.
 
 ## Final replies
 
-Up to 320 Unicode code points of formatted text stay together. Longer replies use blank lines outside fenced code to form two balanced messages, or up to three above 750 points. Short trailing paragraphs stay with the preceding text. An optional standalone `[WECHAT_SPLIT]` line outside a fence requests an explicit break, with up to four text groups. Extra breaks fold into the last group.
+By default, up to 320 Unicode code points of formatted text stay together. Longer replies use blank lines outside fenced code to form two balanced messages, or up to three above 750 points. Short trailing paragraphs stay with the preceding text. An optional standalone `[WECHAT_SPLIT]` line outside a fence requests a break even in short replies. Extra breaks beyond four groups fold into the last group.
+
+The first message goes out immediately. Later text groups have a brief pause, shorter for technical content and skipped for urgent messages and acknowledgments. A new message or **Finish current & stop** skips the wait and preserves delivery order.
 
 Place each `[WECHAT_FILE:absolute path]` line where its file belongs. A file between two pieces of text forces a break even in short replies. The bridge finishes progress delivery before sending the final parts in order and sends each path once per turn. WeChat’s 1,800-point limit can require additional messages. An indivisible link, command or code block longer than that travels as a UTF-8 text attachment.
 
