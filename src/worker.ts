@@ -1,0 +1,143 @@
+import type { OrcaWorkerApi } from 'orca/worker'
+import { defaultDir } from './bridge/files.ts'
+import { Runtime } from './bridge/runtime.ts'
+import { config, describe, type Config } from './bridge/config.ts'
+import { choices, type Field } from './orca/client.ts'
+import { activeContext } from './orca/turn.ts'
+let runtime: Runtime | undefined
+
+export async function request(r: Runtime, input: Record<string, unknown>, s: AbortSignal) {
+  const { state, bridge } = r
+  const { client } = bridge
+  const action = input.action
+  if (action === 'view') return r.snapshot()
+  if (action === 'configure') {
+    const patch = input.patch as Partial<Config>
+    const next = config({ ...state.config, ...patch })
+    if (patch.wechatPrompt) for (const b of Object.values(state.bindings)) b.promptHash = ''
+    if (!next.allowHome)
+      for (const [key, b] of Object.entries(state.bindings)) if (b.home) delete state.bindings[key]
+    if (patch.idleCompaction) for (const b of Object.values(state.bindings)) b.checked = false
+    state.config = next
+    bridge.armAll()
+    await r.save()
+    return r.snapshot()
+  }
+  if (action === 'login') await r.pairLogin()
+  else if (action === 'verify') {
+    if (!r.code || !/^\d{4,10}$/.test(String(input.code))) throw Error('invalid')
+    r.code(String(input.code))
+    r.code = undefined
+    r.change()
+  } else if (action === 'start') await r.start()
+  else if (action === 'stop' || action === 'drain') await r.stop(action === 'drain')
+  else if (action === 'logout') await r.logout()
+  else {
+    const bots = await client.bots(s)
+    if (action === 'bots') return bots.map(({ id, name, paused }) => ({ id, name, paused }))
+    const bot = bots.find((b) => b.id === input.bot)
+    if (!bot) throw Error('no-bot')
+    if (action === 'inspect') {
+      const binding = state.bindings[bot.id]
+      const [chats, catalog, page, options] = await Promise.all([
+        client.chats(bot, s),
+        client.catalog(bot, s),
+        binding ? client.history(binding.id, s, 1).catch(() => undefined) : undefined,
+        binding ? client.session(bot, binding.id, s).catch(() => undefined) : undefined
+      ])
+      if (binding) binding.usage = activeContext(page)
+      const current = options
+      return {
+        chats,
+        choice: choices(bot, catalog, current),
+        usage: binding?.usage ?? null,
+        live: current
+          ? [
+              current.model,
+              current.effort,
+              current.serviceTier ??
+                (typeof current.fastMode === 'boolean' ? 'Fast ' + current.fastMode : '')
+            ]
+              .filter(Boolean)
+              .join(' · ')
+          : ''
+      }
+    }
+    if (bridge.queue.pending.has(bot.id)) throw Error('busy')
+    await bridge.queue.run(bot.id, async () => {
+      switch (action) {
+        case 'default':
+          state.config.defaultBot = bot.id
+          break
+        case 'set': {
+          const field = input.field as Field
+          if (!['agent', 'model', 'fast', 'effort'].includes(field)) throw Error('invalid')
+          const id = field === 'fast' ? (await bridge.target(bot, s)).b.id : undefined
+          await client.set(bot, field, String(input.value), s, id)
+          break
+        }
+        case 'bind':
+        case 'create':
+          if (action === 'bind' && !input.chat) throw Error('invalid')
+          await bridge.bind(bot, action === 'create' ? '' : String(input.chat), s)
+          break
+        case 'unbind':
+          bridge.clock.clear(bot.id)
+          delete state.bindings[bot.id]
+          break
+        default:
+          throw Error('invalid')
+      }
+      await r.save()
+    })
+  }
+  return r.snapshot()
+}
+export default async function activate(orca: OrcaWorkerApi) {
+  const dir = await orca.settings.get('stateDir')
+  const r = (runtime = new Runtime(typeof dir === 'string' && dir ? dir : defaultDir()))
+  const cached = await orca.storage.get('locale')
+  r.hostLanguage = typeof cached === 'string' ? cached : process.env.LC_ALL || process.env.LANG || 'en'
+  let status = ''
+  r.change = () => {
+    const key = r.mode + r.locale
+    if (key !== status) {
+      status = key
+      const expired = r.mode === 'expired',
+        zh = r.locale === 'zh'
+      void orca.host
+        .call('statusBar.update', {
+          id: 'connection',
+          text: expired ? (zh ? '微信 · 请重新扫码' : 'WeChat · Scan again') : zh ? '微信' : 'WeChat',
+          tone: expired ? 'warning' : r.mode === 'online' ? 'success' : 'neutral',
+          visible: expired || r.mode === 'online'
+        })
+        .catch(() => {})
+    }
+    orca.panels.post('changed')
+  }
+  r.notify = (body) => {
+    void orca.host.call('notifications.show', { title: 'WeChat Bridge', body }).catch(() => {})
+  }
+  await r.init()
+  r.change()
+  orca.panels.handle('bridge', async (data, { signal }) => {
+    const input = (data ?? {}) as Record<string, unknown>
+    try {
+      if (typeof input.locale === 'string' && input.locale !== r.hostLanguage) {
+        r.hostLanguage = input.locale
+        await orca.storage.set('locale', input.locale)
+        r.change()
+      }
+      const result = await r.lifecycle.run('actions', () => request(r, input, signal))
+      return JSON.parse(JSON.stringify(result))
+    } catch (e) {
+      const pair = describe(e)
+      return { error: pair[r.locale === 'zh' ? 0 : 1] }
+    }
+  })
+}
+export async function deactivate() {
+  await runtime?.stop(false, true)
+  runtime = undefined
+}

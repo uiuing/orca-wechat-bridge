@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>微信</title>
+<style>
+:root{
+ --fg:var(--orca-foreground,#222); --bg:var(--orca-background,#fff);
+ --secondary:var(--orca-muted-foreground); --line:var(--orca-border);
+ --fill:color-mix(in srgb,var(--fg) 6%,transparent); --action:var(--orca-primary,var(--fg))
+}
+*{box-sizing:border-box}
+body{margin:0 auto;padding:18px clamp(14px,5vw,28px) 44px;max-width:620px;font:13px/1.52 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;color:var(--fg);background:var(--bg);overflow-wrap:anywhere}
+h1,h2,p{margin:0} h1{font-size:22px;letter-spacing:-.6px;font-weight:640}
+h2,summary{font-size:14px;font-weight:610}
+p,small,time{color:var(--secondary);font-size:12px} p{margin:4px 0 10px}
+section,details{border-top:1px solid var(--line);padding:15px 0} header{padding-bottom:16px}
+summary{cursor:pointer} details[open] summary{margin-bottom:10px}
+.flex,.row,.buttons{display:flex;align-items:center;gap:8px;justify-content:space-between}
+.row{min-height:40px} .buttons{justify-content:flex-start;flex-wrap:wrap;margin-top:9px;gap:6px}
+button,input,textarea,select{border:0;border-radius:8px;font:inherit;min-width:0;color:inherit;background:var(--fill);padding:6px 9px;max-width:100%}
+button{font-weight:510;cursor:pointer;transition:background .15s} button:hover{background:var(--line)}button:disabled{opacity:.44;cursor:default}
+button.main{background:var(--action);color:var(--orca-primary-foreground,var(--bg))}button.main:hover{opacity:.84}
+#language{width:auto;margin-right:auto;font-size:11px;background:transparent;color:var(--secondary)}
+.unit{display:flex;align-items:center;width:62%;background:var(--fill);border-radius:8px}.unit #tokens{flex:1;background:none}.unit b{padding-right:11px;color:var(--secondary)}
+
+.link{color:var(--action);background:none;padding:4px}.danger{color:var(--orca-destructive)}
+select,input[type=number],input[type=text]{width:62%;text-overflow:ellipsis}
+option{background:var(--bg);color:var(--fg)}
+textarea{resize:vertical;width:100%;font-size:12px;line-height:1.6;display:block;margin:6px 0}
+:focus-visible{outline:2px solid var(--action);outline-offset:1px}
+input[type=checkbox]{appearance:none;flex-shrink:0;width:33px;height:20px;background:color-mix(in srgb,var(--fg) 19%,transparent);padding:2px;border-radius:12px;margin:0;cursor:pointer}
+input[type=checkbox]::before{content:"";display:block;width:16px;height:16px;border-radius:50%;background:white;box-shadow:0 1px 3px #0002;transition:transform .16s}
+input:checked{background:#22a561}input:checked::before{transform:translateX(13px)}
+#status{font-size:12px;color:var(--secondary);display:flex;align-items:center;gap:6px}
+#status:before{content:"";background:var(--secondary);border-radius:100%;width:7px;height:7px}
+#status[data-on=true]:before{background:#28b364}
+#qr{background:#ffffff;display:block;width:min(100%,254px);border-radius:17px;margin:16px auto 12px;padding:10px;image-rendering:pixelated}
+#pair{text-align:center}#pair input{width:136px}
+[hidden]{display:none!important}
+#notice{position:sticky;top:5px;z-index:1;background:var(--bg);color:var(--action);box-shadow:0 2px 10px #0001;padding:9px;border-radius:8px;cursor:pointer}
+#notice:empty{display:none}
+#target{white-space:pre-line}#logs{padding:0;list-style:none;margin:8px 0}li{display:flex;align-items:baseline;gap:10px;padding:5px 0;font-size:12px}time{font-variant-numeric:tabular-nums;white-space:nowrap}
+@media(max-width:285px){.row:has(select){display:block;padding:5px 0}select{width:100%}}
+</style>
+</head>
+<body>
+<div role="status" id="notice"></div>
+<header>
+ <div class="flex"><h1>微信</h1><select aria-label="Language" id="language"><option value="auto">跟随 Orca</option><option value="zh">简体中文</option><option value="en">English</option></select><span id="status">未连接</span></div>
+ <p id="detail">扫码绑定自己的微信号，仅接收你的消息。</p>
+ <div id="pair" hidden><img id="qr" alt="微信登录二维码" hidden><p id="pairHint"></p>
+ <form id="verify" hidden><input id="code" aria-label="配对码" inputmode="numeric" autocomplete="off" placeholder="微信配对码" required><button class="main">提交</button></form></div>
+ <div class="buttons"><button class="main" id="login">扫码连接</button><button class="main" id="start" hidden>启动</button><button id="drain" hidden>排空后停止</button><button id="stop" hidden>停止</button><button class="danger link" id="logout" hidden>解绑微信</button></div>
+</header>
+<section>
+ <div class="flex"><h2>机器人与对话</h2><button class="link" id="refresh">刷新</button></div>
+ <label class="row">机器人<select id="bot"></select></label>
+ <div class="row"><small id="defaultHint"></small><button class="link" id="makeDefault">设为默认</button></div>
+ <label class="row">微信对话<select id="chat"><option>未绑定</option></select></label>
+ <div class="buttons"><button class="main" id="bind">绑定所选</button><button id="create">新建对话</button><button class="link" id="unbind">解除绑定</button></div>
+ <label class="row"><small>允许主动选择主聊天</small><input id="home" type="checkbox"></label>
+ <p id="target"></p>
+ <label class="row">Agent<select id="agent"></select></label>
+ <label class="row">模型<select id="model"></select></label>
+ <label class="row">推理强度<select id="effort"></select></label>
+ <label class="row">Fast 模式<select id="fast"></select></label>
+ <p id="engineHint">Fast 仅影响绑定对话。其他选项修改机器人默认值，切换引擎后请新建对话。</p>
+</section>
+<details><summary>快捷别名</summary><p>每行一组，格式为「别名 = 机器人全名」。</p><textarea id="aliases" rows="3" aria-label="快捷别名"></textarea><button data-save="aliases">保存别名</button></details>
+<section>
+ <label class="row"><h2>闲置自动压缩</h2><input type="checkbox" id="idle" checked></label>
+ <div id="timing">
+ <label class="row">闲置时间<select id="minutes"><option value="30">30 分钟</option><option value="60" selected>1 小时</option><option value="120">2 小时</option><option value="240">4 小时</option><option value="360">6 小时</option><option value="720">12 小时</option><option value="1440">24 小时</option><option value="0">自定义</option></select></label>
+ <label class="row" id="customRow" hidden>分钟<input type="number" id="custom" min="1" value="60"></label>
+ <label class="row">上下文超过<span class="unit"><input type="number" id="tokens" min="1" max="100000" step="1" value="250"><b>k</b></span></label>
+ <small>两项都超过才压缩。读不到当前用量时跳过。</small>
+ </div>
+</section>
+<section>
+ <label class="row"><h2>微信回复风格</h2><input type="checkbox" id="prompt" checked></label>
+ <details style="border:0;padding:3px 0 10px"><summary style="font-size:12px;font-weight:400;color:var(--action)">编辑提示词</summary>
+ <textarea id="template" rows="8" maxlength="3000" aria-label="微信提示词"></textarea>
+ <div class="buttons"><button data-save="template">保存提示词</button><button class="link" id="reset">恢复默认</button></div></details>
+ <label class="row">整理 Markdown 排版<input id="format" type="checkbox" checked></label>
+</section>
+<details><summary>自动新建对话</summary><p>默认一直使用同一对话。填 0 表示关闭，下次收到消息时检查。</p>
+ <label class="row">闲置分钟<input id="rotateIdle" type="number" min="0" value="0"></label>
+ <label class="row">累计轮数<input id="rotateTurns" type="number" min="0" value="0"></label>
+ <label class="row">跨日重置<input id="daily" type="checkbox"></label>
+</details>
+<section><h2>最近活动</h2><ol id="logs"></ol><p id="empty">还没有收发记录。</p></section>
+<script src="panel.js"></script>
+</body>
+</html>

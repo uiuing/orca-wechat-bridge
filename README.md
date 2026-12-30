@@ -1,0 +1,79 @@
+# Orca WeChat Bridge
+
+Use a personal WeChat account to talk to local Orca bots. Pair by QR, pick a conversation for each bot, and send text, voice transcripts, pictures, videos or files. Replies come back automatically.
+
+This independent plugin connects directly to iLink and the WeChat CDN. Orca loads the TypeScript worker and HTML panel without a build or a runtime package install. The interface follows Orca’s theme and language. English and Simplified Chinese can also be selected manually.
+
+[简体中文](README.zh-CN.md) · [Design and verification](docs/verification.md) · [Agent skill](skills/orca-wechat-bridge/SKILL.md)
+
+<p>
+  <img width="340" src="docs/light.png" alt="Light panel in English with a sample bot, conversation and model controls">
+  <img width="340" src="docs/dark.png" alt="Dark panel in Chinese with a sample bot, conversation and model controls">
+</p>
+
+The screenshots use a demonstration QR and synthetic data. Generate your own login code in the panel.
+
+## Get started
+
+1. Use Orca desktop 1.4.328 or later with its CLI on the worker’s PATH, an installed chat agent, and at least one local bot. Sign in to your agent in Orca. The optional notification CLI needs Node.js 22.18 or newer.
+2. From a reviewed checkout, run `orca plugin inspect . --json`, then `orca plugin dev load . --json`. Review the access and use the exact approval command Orca prints. Development mode runs future edits in this directory. For a local installation use `orca plugin install . --json` instead.
+3. Open **WeChat** in the sidebar. Pick a bot and press **New chat**, or choose an existing open chat and press **Bind**. Set the default bot. Home is hidden unless you explicitly enable Home selection. Disabling that option removes existing Home bindings.
+4. Press **Connect**, scan with your own WeChat and confirm on your phone. Enter a verification code if requested. Send `/status` to check the binding.
+
+Keep Orca running. **Drain & stop** finishes accepted messages and stops receiving. **Stop** cancels local waits and typing. A turn already accepted by Orca can still finish there. **Unlink** clears local pairing, bindings and preferences. Remove downloaded files separately. To remove the development plugin, run `orca plugin dev unload . --json`.
+
+## Commands
+
+| Message | Effect |
+| --- | --- |
+| `/bots` | List local bots, aliases, defaults and bindings. |
+| `/use Demo Bot` | Set a default. Names can contain spaces. |
+| `@Demo Bot hello` | Route one message to another bot. Aliases precede full names. Within each group the longest case-insensitive boundary match wins. |
+| `/status` | Show the current binding, model settings and context usage. |
+| `/new` · `/continue` | Bind a new side chat or confirm the existing binding. Old chats remain in Orca. |
+| `/agent` · `/model` · `/effort` · `/fast` | List current and available choices. Append one listed value to change it, e.g. `@Demo Bot /effort high`. |
+| `/compact` | Request native compaction in the bound idle chat, independent of automatic thresholds. |
+| `/help` | List commands. |
+
+The first three engine settings update **bot defaults** through `bot set` and are read back. Bots may also use those defaults for automations. A matching open chat can pick them up on the next turn. Provider switches and chats with overrides may need `/new`. Fast changes **only the bound chat** for the next turn. Availability depends on the selected agent, model and host. Fast may increase usage. The bridge never edits provider config files or global hooks.
+
+## Conversation behavior
+
+* A binding stays put. Optional rotation by idle time, turn count or local calendar day is off by default.
+* Auto-compaction starts enabled. The last successful WeChat exchange schedules a single check. The current context must exceed **250,000 tokens** and inactivity must exceed **60 minutes**. In the panel, 250 with the fixed **k** suffix means 250,000. Both limits are strict. A busy, unchanged or unmeasurable chat is skipped. Earlier history, cumulative billing and window size never stand in for current usage. Approximate input counts are marked ≈.
+* The editable prompt is sent on the first bridged turn and after a change or compaction. Follow-ups use a short channel cue. Switching the prompt off sends no cue. The independent plain-text formatter simplifies headings, emphasis and simple pipe tables, and protects links and code fences.
+* The worker long-polls iLink for up to 35 seconds. A durable cursor and owner-only queue survive restarts. Ambiguous interrupted work is flagged and withheld from automatic resubmission. The bridge waits for Orca’s send receipt in five-minute segments. Shared, failed and unverified turns yield a notice. An idle bridge runs no CLI polling or terminal sessions. Opening or refreshing the panel requests current catalogs.
+
+## Attachments and progress
+
+Incoming attachments are decrypted into the private `inbox` directory. The local agent receives their paths. Incoming voice uses the transcript supplied by WeChat. A file is limited to 32 MiB. Place outgoing deliverables under `~/Downloads/WeChat Outbox/`. Use a standalone line with `[WECHAT_FILE:absolute path]` in a bot’s final response. The bridge removes the marker, checks the path and uploads the file. The outbox is a **sharing boundary**. Keep it free of unrelated or confidential files.
+
+For proactive messages to the paired owner, from this checkout run
+
+```sh
+node bin/orca-wechat-bridge.mjs --text 'The export is ready.'
+node bin/orca-wechat-bridge.mjs --file "$HOME/Downloads/WeChat Outbox/report.pdf"
+```
+
+The CLI shares the worker’s protocol, safety checks and most recent WeChat context. A valid pairing and a usable WeChat reply window are required. Delivery remains subject to WeChat limits. The CLI can send even when receiving is paused. Avoid concurrent bridge instances for one account.
+
+## Trust and data
+
+This is a **trusted worker** with the local OS user’s Node.js privileges. Its three Orca capabilities store the locale, read the private directory setting and show expiry notifications. The local CLI and a restricted set of local desktop RPCs handle bot and session operations. The latter use the profile supplied by Orca and can change across releases. Failures do not trigger a terminal fallback.
+
+Only the paired WeChat user’s direct messages are accepted. That person can invoke whatever the chosen agent is allowed to do. Review the bot’s own permissions before pairing. Login redirects accept only HTTPS subdomains of `weixin.qq.com` and carry no bearer token. Authenticated requests use `ilinkai.weixin.qq.com` and encrypted media use `novac2c.cdn.weixin.qq.com/c2c`. AES-128-ECB is the iLink media format. Your configured agent provider still receives the bridged content.
+
+Local state defaults to `~/.orca-wechat-bridge/` (0700 on POSIX). The atomic `state.json` (0600) contains plaintext credentials, cursor, queued messages, recent quote text, bot choices, settings and recent activity. Downloaded files are retained for the owner to manage. Protect the directory and backups. Use a private absolute `stateDir` in plugin settings and restart the worker to change locations. Pass the same path with `--state-dir` to the optional CLI. Windows users should restrict directory ACLs to their account.
+
+## Development
+
+```sh
+orca plugin types . --json
+orca plugin validate . --json
+orca plugin test . --json
+orca plugin check . --json
+```
+
+The tests use fixtures and private temporary directories. To type-check, install TypeScript and Node types locally for development and run `npx tsc -p .`. See [the validation notes](docs/verification.md) for platform coverage and limitations.
+
+[MIT](LICENSE) © uiuing

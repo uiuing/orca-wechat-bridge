@@ -1,0 +1,156 @@
+import { test } from 'orca/testing'
+import assert from 'node:assert/strict'
+import { mkdtemp, rm, readFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, dirname } from 'node:path'
+import { Link, login, Expired, parseWire, loginOrigin, cdnUrl, CDN, API } from './client.ts'
+import { mediaKey, crypt, upload, receive } from './media.ts'
+import { matrix, qrPng, qrSvg, qrText } from './qr.ts'
+const signal = new AbortController().signal
+const link = new Link({ owner: 'owner', token: 'placeholder', bot: 'sample' })
+async function mock(handler: typeof fetch, work: () => Promise<void>) {
+  const original = globalThis.fetch
+  try {
+    globalThis.fetch = handler
+    await work()
+  } finally {
+    globalThis.fetch = original
+  }
+}
+test('uint64 and quoted escapes survive, decimal values stay numeric', () => {
+  const o = parseWire(
+    '{"message_id":18446744073709551615,"svr_id":1,"text":"12345678901234567890","v":1.5}'
+  )
+  assert.equal(o.message_id, '18446744073709551615')
+  assert.equal(o.svr_id, '1')
+  assert.equal(o.text, '12345678901234567890')
+  assert.equal(o.v, 1.5)
+})
+test('strict HTTPS origin and CDN constraints', () => {
+  assert.equal(loginOrigin('abc.weixin.qq.com'), 'https://abc.weixin.qq.com')
+  for (const url of [
+    'http://abc.weixin.qq.com',
+    'https://abc.weixin.qq.com@other.org',
+    'https://ab.weixin.qq.com:8080',
+    'https://abc.weixin.qq.com.x',
+    'a.weixin.qq.com/path',
+    'localhost',
+    'https://a.weixin.qq.com#fragment',
+    'evilweixin.qq.com'
+  ])
+    assert.throws(() => loginOrigin(url))
+  for (const url of [
+    'https://example.org',
+    CDN + '/../off',
+    'http://novac2c.cdn.weixin.qq.com/c2c/file'
+  ])
+    assert.throws(() => cdnUrl(url))
+})
+test('login redirects never carry bearer credentials; verification returns the paired owner', () =>
+  mock(
+    async (url, init) => {
+      assert.equal(new Headers(init?.headers).has('authorization'), false)
+      assert.equal(init?.redirect, 'error')
+      const u = new URL(String(url))
+      if (u.pathname.endsWith('get_bot_qrcode'))
+        return Response.json({ qrcode: 'fixture', qrcode_img_content: 'sample' })
+      if (u.origin === API)
+        return Response.json({ status: 'scaned_but_redirect', redirect_host: 'region.weixin.qq.com' })
+      if (!u.searchParams.has('verify_code')) return Response.json({ status: 'need_verifycode' })
+      assert.equal(u.searchParams.get('verify_code'), '123456')
+      return Response.json({
+        status: 'confirmed',
+        ilink_user_id: 'owner',
+        ilink_bot_id: 'bot',
+        bot_token: 'placeholder'
+      })
+    },
+    async () => {
+      assert.equal(
+        (
+          await login(
+            signal,
+            () => {},
+            async () => '123456'
+          )
+        ).owner,
+        'owner'
+      )
+    }
+  ))
+test('long poll cursor, authorization and both expiry signals', async () => {
+  for (const status of [200, 401])
+    await mock(
+      async (url, init) => {
+        assert.equal(url, API + '/ilink/bot/getupdates')
+        assert.equal(JSON.parse(String(init?.body)).get_updates_buf, 'checkpoint')
+        assert.equal(new Headers(init?.headers).get('Authorization'), 'Bearer placeholder')
+        return Response.json({ errcode: -14 }, { status })
+      },
+      () => assert.rejects(link.updates('checkpoint', signal), Expired)
+    )
+})
+test('local PNG, SVG and text support versions 1 to 10', () => {
+  for (const [i, n] of [9, 25, 40, 68, 96, 120, 150, 170, 210, 260].entries()) {
+    const text = 'x'.repeat(n)
+    assert.equal(matrix(text).length, 21 + i * 4)
+    assert.match(qrPng(text), /^data:image\/png;base64,iVBOR/)
+    assert.match(qrSvg(text), /<path/)
+    assert.equal(qrText(text).split('\n').length, 29 + i * 4)
+  }
+  assert.throws(() => matrix('x'.repeat(300)))
+})
+test('AES-128 ECB CDN bidirectional media, strict metadata and local filenames', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wx-media-'))
+  let cipher = new Uint8Array(0)
+  try {
+    const raw = Buffer.from('sixteen bytes!!!')
+    const key = Buffer.alloc(16, 32)
+    assert.deepEqual(mediaKey(key.toString('base64')), key)
+    assert.deepEqual(crypt(crypt(raw, key), key, true), raw)
+    await mock(
+      async (url, init) => {
+        if (String(url).startsWith(API)) {
+          const body = JSON.parse(String(init?.body))
+          assert.equal(body.rawsize, raw.length)
+          assert.equal(body.filesize, 32)
+          return Response.json({ upload_param: 'sample' })
+        }
+        assert.ok(String(url).startsWith(CDN))
+        assert.equal(new Headers(init?.headers).has('Authorization'), false)
+        if (init?.method === 'POST') {
+          cipher = new Uint8Array(init.body as Uint8Array)
+          return new Response(null, { headers: { 'x-encrypted-param': 'download' } })
+        }
+        return new Response(cipher)
+      },
+      async () => {
+        for (const file of ['sample.png', 'sample.mp4', 'sample.pdf']) {
+          const part = await upload(link, file, raw, signal)
+          if (part.file_item) part.file_item.file_name = '../escape.pdf'
+          const path = (await receive(part, dir, signal))!
+          assert.equal(dirname(path), dir)
+          assert.deepEqual(await readFile(path), raw)
+        }
+      }
+    )
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+test('typing is cancelled even if the turn fails', () =>
+  mock(
+    async (url, init) => {
+      if (String(url).endsWith('getconfig')) return Response.json({ typing_ticket: 'sample' })
+      events.push(JSON.parse(String(init?.body)).status)
+      return Response.json({})
+    },
+    async () => {
+      events.length = 0
+      const stop = link.typing(signal, () => {})
+      await new Promise((r) => setTimeout(r, 20))
+      await stop()
+      assert.deepEqual(events, [1, 2])
+    }
+  ))
+const events: number[] = []

@@ -1,0 +1,58 @@
+{
+  "manifestVersion": 2,
+  "id": "wechat-bridge",
+  "publisher": "uiuing",
+  "name": "WeChat Bridge",
+  "version": "0.1.0",
+  "description": "Bridge personal WeChat messages and attachments to local Orca bots over iLink. Pair by QR, choose chats and manage model settings without a terminal.",
+  "author": { "name": "uiuing" },
+  "repository": "https://github.com/uiuing/orca-wechat-bridge",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.328"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "wechat",
+        "title": "WeChat",
+        "icon": {
+          "viewBox": "0 0 24 24",
+          "path": "M12 3 C17 3 21 6 21 11 C21 16 17 19 12 19 L9 19 L4 22 L5 17 C3 15 2 13 2 11 C2 6 6 3 12 3 M8 11 L8 10 M15 11 L15 10"
+        },
+        "entry": "panel/index.html",
+        "ui": "html",
+        "whenHidden": "close"
+      }
+    ],
+    "settings": [
+      {
+        "key": "stateDir",
+        "title": "Private state directory (absolute path, restart to apply)",
+        "type": "string",
+        "default": ""
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "connection",
+        "text": "微信",
+        "tooltip": "WeChat Bridge"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "notifications:show"
+    }
+  ]
+}

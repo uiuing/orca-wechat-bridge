@@ -1,0 +1,17 @@
+{
+  "name": "orca-wechat-bridge",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "bin": {
+    "orca-wechat-bridge": "bin/orca-wechat-bridge.mjs"
+  },
+  "scripts": {
+    "test": "orca plugin test .",
+    "check": "orca plugin validate . && orca plugin check ."
+  }
+}

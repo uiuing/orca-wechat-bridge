@@ -1,0 +1,121 @@
+import { idleDefaults, type Binding } from './idle.ts'
+import type { Incoming, Credentials } from '../ilink/client.ts'
+export const configDefaults = {
+  language: 'auto',
+  defaultBot: '',
+  allowHome: false,
+  botAliases: {} as Record<string, string>,
+  wechatPrompt: { enabled: true, template: '' },
+  formatOutboundMarkdown: true,
+  idleCompaction: idleDefaults,
+  rotation: { idleMinutes: 0, turns: 0, daily: false }
+}
+export type Config = typeof configDefaults
+export function config(input: Config): Config {
+  const bool = (x: boolean) => {
+    if (typeof x !== 'boolean') throw Error('invalid')
+    return x
+  }
+  const number = (x: number, min = 1, max = 30000) => {
+    if (!Number.isSafeInteger(x) || x < min || x > max) throw Error('invalid')
+    return x
+  }
+  const i = input.idleCompaction,
+    r = input.rotation,
+    p = input.wechatPrompt
+  const entries = Object.entries(input.botAliases)
+  if (
+    !['auto', 'en', 'zh'].includes(input.language) ||
+    typeof input.defaultBot !== 'string' ||
+    typeof p.template !== 'string' ||
+    p.template.length > 3000 ||
+    entries.some(([a, b]) => !a.trim() || /[=\n@]/.test(a) || !b || typeof b !== 'string') ||
+    new Set(entries.map(([a]) => a.toLowerCase())).size !== entries.length
+  )
+    throw Error('invalid')
+  return {
+    language: input.language,
+    defaultBot: input.defaultBot,
+    allowHome: bool(input.allowHome),
+    botAliases: Object.fromEntries(entries),
+    wechatPrompt: { enabled: bool(p.enabled), template: p.template.trim() },
+    formatOutboundMarkdown: bool(input.formatOutboundMarkdown),
+    idleCompaction: {
+      enabled: bool(i.enabled),
+      minContextTokens: number(i.minContextTokens / 1000, 1, 100000) * 1000,
+      idleMinutes: number(i.idleMinutes)
+    },
+    rotation: { idleMinutes: number(r.idleMinutes, 0), turns: number(r.turns, 0), daily: bool(r.daily) }
+  }
+}
+export interface State {
+  config: Config
+  bindings: Record<string, Binding>
+  enabled: boolean
+  expired: boolean
+  cursor: string
+  credentials?: Credentials
+  seen: string[]
+  quotes: Record<string, string>
+  logs: { at: number; zh: string; en: string }[]
+  pending: { id: string; message: Incoming; started?: boolean }[]
+}
+export function initial(): State {
+  return {
+    config: structuredClone(configDefaults),
+    bindings: {},
+    enabled: false,
+    expired: false,
+    cursor: '',
+    seen: [],
+    quotes: {},
+    logs: [],
+    pending: []
+  }
+}
+export function language(value: string) {
+  return /^zh/i.test(value.trim()) ? 'zh' : 'en'
+}
+const messages: Record<string, [string, string]> = {
+  'no-bot': [
+    '请先用 /bots 查看，再用 /use 选择可用的机器人。',
+    'Use /bots, then /use to select an available bot.'
+  ],
+  'no-chat': ['请先在面板绑定对话，或发送 /new。', 'Bind a chat in the panel or send /new.'],
+  'target-changed': ['目标已变更，请刷新后重试。', 'Target changed. Refresh and try again.'],
+  'choice-unavailable': ['此选项不可用。', 'This option is unavailable.'],
+  'readback-failed': ['未能确认更改，请刷新后核对。', 'Could not verify the change. Refresh to check.'],
+  'create-refused': ['Orca 未能创建对话。', 'Orca declined chat creation.'],
+  'create-unverified': [
+    '未验证新对话，请刷新列表。',
+    'Could not verify the new chat. Refresh the list.'
+  ],
+  'reply-unverified': ['无法确认本轮回复，请在 Orca 查看。', 'Could not verify this reply. Check Orca.'],
+  'send-refused': ['Orca 未接受消息。', 'Orca declined the message.'],
+  'turn-failed': ['本轮失败或已中止，请在 Orca 查看。', 'Turn failed or stopped. Check Orca.'],
+  'shared-turn': ['本轮合并了其他输入，请在 Orca 查看。', 'This turn included other input. Check Orca.'],
+  'compact-unavailable': ['该会话未报告压缩能力。', 'Compaction is unavailable for this chat.'],
+  'compact-unverified': ['未确认压缩成功。', 'Could not verify compaction.'],
+  busy: ['对话仍在工作，已跳过压缩。', 'Chat busy. Skipped compaction.'],
+  'unsafe-file': [
+    '文件未发送，请检查发件目录和文件权限。',
+    'File withheld. Check the outbox and file permissions.'
+  ],
+  invalid: ['请检查输入值。', 'Check the input values.'],
+  'unsafe-directory': ['请使用独立的私有目录。', 'Choose a dedicated private directory.'],
+  '登录已过期，请重新扫码': ['登录已过期，请重新扫码。', 'Login expired. Scan again.'],
+  '二维码已失效，请重新扫码': ['二维码已失效，请重新扫码。', 'QR expired. Scan again.'],
+  '配对码已锁定，请稍后重试': ['配对码已锁定，请稍后重试。', 'Verification locked. Try later.'],
+  '微信已绑定，请先在微信中解除原绑定': [
+    '微信已绑定，请先在微信中解除原绑定。',
+    'Unlink the existing account in WeChat first.'
+  ],
+  附件下载失败: ['附件下载失败。', 'Could not download the attachment.'],
+  微信附件上传失败: ['附件上传失败。', 'Could not upload the attachment.']
+}
+export function describe(error: unknown): [string, string] {
+  const reason = error instanceof Error ? error.message : ''
+  if (Object.hasOwn(messages, reason)) return messages[reason]
+  if (/^(?:Orca(?: CLI)? · [\w_]+|iLink HTTP \d+)$/.test(reason)) return [reason, reason]
+  return ['操作失败，请检查连接和设置。', 'Operation failed. Check the connection and settings.']
+}
