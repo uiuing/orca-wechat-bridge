@@ -288,13 +288,17 @@ export class Orca {
       operationId: chat.operationId
     }
   }
-  private async wait(id: string, receipt: Receipt, s: AbortSignal) {
+  private async wait(id: string, receipt: Receipt, s: AbortSignal, placed?: () => void) {
     // Cap both elapsed time and the number of timeout verdicts, even on a broken host.
     const deadline = AbortSignal.timeout(2 * 60 * 60 * 1000)
     const live = AbortSignal.any([s, deadline])
-    for (let attempts = 0; attempts < 24; attempts++) {
+    let running = false
+    for (let attempts = 0; attempts < (placed ? 25 : 24); attempts++) {
+      // A short first wait can prove placement before the turn ends. An
+      // accepted receipt alone might still be queued or refused.
+      const seconds = placed && !attempts ? '1' : '300'
       const wait = await this.run(
-        ['agent', 'wait', receipt.requestId, '--timeout', '300'],
+        ['agent', 'wait', receipt.requestId, '--timeout', seconds],
         live,
         320000
       ).catch((e) => {
@@ -303,8 +307,18 @@ export class Orca {
       })
       if (wait.requestId !== receipt.requestId || (wait.orcaSessionId && wait.orcaSessionId !== id))
         throw Error('target-changed')
-      if (wait.status === 'timed_out') continue
-      if (wait.status === 'refused' || wait.status === 'unproven') return 'retry'
+      if (wait.status === 'timed_out') {
+        if (placed && !running && wait.stage === 'turn_running') {
+          running = true
+          placed()
+        }
+        continue
+      }
+      if (wait.status === 'refused' || wait.status === 'unproven') {
+        // Once attributed to a running turn, retry could execute out of order.
+        if (running) throw Error('reply-unverified')
+        return 'retry'
+      }
       if (wait.status !== 'done' || wait.outcome !== 'success') throw Error('turn-failed')
       if (wait.turn === 'shared') return 'shared'
       if (wait.turn !== 'own') throw Error('turn-failed')
@@ -331,8 +345,8 @@ export class Orca {
     if (verdict !== 'own') throw Error('turn-failed')
     return { sessionId: receipt.sessionId, operationId: receipt.operationId }
   }
-  // Serialize admissions, not waits. The host reports done/shared only when
-  // the joined turn ends. A later burst may still steer before then.
+  // Later bursts may steer after the host confirms a running turn and
+  // another history check still identifies our opener.
   async steer(
     id: string,
     operation: string,
@@ -354,16 +368,24 @@ export class Orca {
     if (!live()) return
     const receipt = await this.submit(id, text, s, true)
     if (receipt.sessionId !== id) throw Error('target-changed')
-    return { verdict: this.steeringResult(id, text, prior.entries, receipt, s) }
+    let release!: (running: boolean) => void
+    const placed = new Promise<boolean>((resolve) => {
+      release = resolve
+    })
+    const verdict = this.steeringResult(id, text, prior.entries, receipt, s, () =>
+      release(true)
+    ).finally(() => release(false))
+    return { verdict, placed }
   }
   private async steeringResult(
     id: string,
     text: string,
     prior: Entry[],
     receipt: Receipt,
-    s: AbortSignal
+    s: AbortSignal,
+    placed: () => void
   ): Promise<Steering> {
-    const kind = await this.wait(id, receipt, s)
+    const kind = await this.wait(id, receipt, s, placed)
     if (kind !== 'own') return { kind }
     return { kind, answer: await this.answer(id, text, prior, receipt, s) }
   }

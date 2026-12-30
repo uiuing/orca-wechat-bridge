@@ -1,7 +1,7 @@
 import { type Bot, Orca, choices, type Field } from '../orca/client.ts'
 import { activeContext } from '../orca/turn.ts'
 import { type Incoming, Link } from '../ilink/client.ts'
-import { Inbound, type Job, type Input } from './inbound.ts'
+import { Inbound, interrupted, type Job, type Input } from './inbound.ts'
 import { deliver } from './delivery.ts'
 import { incoming } from './format.ts'
 import { type Binding, deadline, due, fresh, IdleTimers } from './idle.ts'
@@ -225,10 +225,20 @@ export class Bridge {
         .join('\n\n') || this.say('尚无机器人', 'No bots')
     )
   }
-  private inbox?: Inbound
+  private inbox = new Map<string, Inbound>()
+  private group?: Inbound
+  private cut() {
+    this.group?.cut()
+    this.group = undefined
+  }
+  private close(lane?: Inbound) {
+    if (!lane || this.inbox.get(lane.botId) !== lane) return
+    if (this.group === lane) this.group = undefined
+    lane.seal()
+    this.inbox.delete(lane.botId)
+  }
   flush() {
-    this.inbox?.seal()
-    this.inbox = undefined
+    for (const lane of this.inbox.values()) this.close(lane)
   }
   private async refresh(target: Bot, s: AbortSignal) {
     const bot = (await this.client.bots(s)).find((b) => b.id === target.id && !b.paused)
@@ -236,12 +246,17 @@ export class Bridge {
     return bot
   }
   private submit(link: Link, bot: Bot, s: AbortSignal, input: Input, immediate: boolean) {
-    if (this.inbox && this.inbox.botId !== bot.id) this.flush()
-    if (this.inbox) return this.inbox.add(input)
+    if (this.group?.botId !== bot.id) this.cut()
+    const current = this.inbox.get(bot.id)
+    if (current) {
+      this.group = current
+      return current.add(input)
+    }
     const lane = new Inbound(bot.id)
-    this.inbox = lane
+    this.inbox.set(bot.id, lane)
+    this.group = lane
     const result = lane.add(input)
-    if (immediate) this.flush()
+    if (immediate) this.close(lane)
     const queued = this.queue.pending.has(bot.id)
     this.clock.clear(bot.id)
     void this.queue
@@ -249,17 +264,26 @@ export class Bridge {
         bot.id,
         async () => {
           try {
-            if (queued) bot = await this.refresh(bot, s)
-            while (lane.pending.length) await deliver(this, lane, bot, link, s)
+            while (lane.pending.length) {
+              const members = await lane.take(s)
+              try {
+                const target = queued ? await this.refresh(bot, s) : bot
+                await deliver(this, lane, target, link, s, members)
+              } catch (error) {
+                s.throwIfAborted()
+                if (interrupted(error)) throw error
+                lane.finish(members, error)
+              }
+            }
           } finally {
-            if (this.inbox === lane) this.flush()
+            this.close(lane)
           }
         },
         s
       )
       .catch((error) => {
-        if (this.inbox === lane) this.flush()
-        lane.fail(error)
+        this.close(lane)
+        lane.fail(error, s.aborted)
       })
       .finally(() => this.arm(bot.id))
     return result
@@ -292,9 +316,9 @@ export class Bridge {
     // peers already awaiting discovery, without delaying local help.
     if (raw.startsWith('/') || (!raw && !hasMedia && !data.quotes.length)) {
       if (this.roster) {
-        const cut = () => this.flush()
+        const cut = () => this.cut()
         void this.roster.pending.then(cut, cut)
-      } else this.flush()
+      } else this.cut()
     }
     if (!raw && !hasMedia && !data.quotes.length)
       return respond(this.say('没有收到文字或语音转写。', 'No text or voice transcript received.'))
@@ -309,12 +333,12 @@ export class Bridge {
       routed = route(data.text, bots, this.cfg.botAliases, this.cfg.defaultBot)
       pin?.(routed.bot.id)
     } catch (error) {
-      this.flush()
+      this.cut()
       throw error
     }
     const { bot: target, text, use } = routed
     const command = use || text.trimStart().startsWith('/')
-    if (command || (!text.trim() && !data.quotes.length && !hasMedia)) this.flush()
+    if (command || (!text.trim() && !data.quotes.length && !hasMedia)) this.cut()
     let bot = target
     if (!text.trim() && !data.quotes.length && !hasMedia) throw Error('empty-message')
     const cmd = !hasMedia ? text.trim().match(/^\/(\w+)(?:\s+(.+))?$/) : null
@@ -324,7 +348,11 @@ export class Bridge {
       verb && ['agent', 'model', 'effort', 'fast'].includes(verb) ? (verb as Field) : undefined
     if (use) {
       // Select synchronously so the next unaddressed message observes /use.
-      this.cfg.defaultBot = bot.id
+      if (this.cfg.defaultBot !== bot.id) {
+        this.close(this.inbox.get(this.cfg.defaultBot))
+        this.close(this.inbox.get(bot.id))
+        this.cfg.defaultBot = bot.id
+      }
       await claim()
       await this.host.save()
       return send(this.say('默认机器人 · ', 'Default bot · ') + bot.name)
@@ -360,6 +388,8 @@ export class Bridge {
         ].join('\n')
       )
     }
+    // Writes and unknown slash commands keep their own FIFO position.
+    if (command) this.close(this.inbox.get(bot.id))
     if (verb !== 'new' && verb !== 'compact' && !field) {
       const result = this.submit(
         link,
@@ -370,7 +400,7 @@ export class Bridge {
       )
       // A drain can arrive while an entire poll is still discovering bots.
       // Keep peers from that poll together and skip their quiet window.
-      if (receive?.aborted) this.inbox?.seal()
+      if (receive?.aborted) this.inbox.get(bot.id)?.seal()
       return result
     }
     const queued = this.queue.pending.has(bot.id)

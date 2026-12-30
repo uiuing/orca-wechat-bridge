@@ -20,12 +20,13 @@ export function enqueue(state: State, messages: Incoming[], cursor?: string) {
         createHash('sha256').update(JSON.stringify(message)).digest('hex')
     )
     if (state.seen.includes(id) || state.pending.some((job) => job.id === id)) continue
-    if (message.context_token) c.context = message.context_token
+    const originalContext = typeof message.context_token === 'string' && !!message.context_token.trim()
+    if (originalContext) c.context = message.context_token
     state.pending.push({
       id,
       // A fallback context remains useful for normal replies, never for progress.
-      originalContext: typeof message.context_token === 'string' && !!message.context_token.trim(),
-      message: { ...message, context_token: message.context_token || c.context }
+      originalContext,
+      message: { ...message, context_token: c.context }
     })
   }
   if (cursor !== undefined) state.cursor = cursor

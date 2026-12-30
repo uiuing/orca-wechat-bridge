@@ -4,11 +4,12 @@ import { mkdtemp, readFile, rm, mkdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { windowFor, type Member } from './inbound.ts'
+import { describe } from './config.ts'
+import { Inbound, windowFor, type Member } from './inbound.ts'
 import { crypt } from '../ilink/media.ts'
 import { Runtime, enqueue } from './runtime.ts'
 import { fresh, deadline } from './idle.ts'
-import { Link, type Incoming } from '../ilink/client.ts'
+import { Expired, Link, type Incoming } from '../ilink/client.ts'
 import { request } from '../worker.ts'
 import { store, outbox } from './files.ts'
 import { Orca, type Bot } from '../orca/client.ts'
@@ -639,7 +640,7 @@ test('drain seals immediately, stop keeps the unclaimed burst for restart', () =
     assert.deepEqual(sent, ['context b → a\nb'])
   }))
 
-test('commands and bot switches cut batches, preserve /use and prevent steering', () =>
+test('a write command and /use close the affected turns while read commands bypass the FIFO', () =>
   fixture(async (r, link, sent) => {
     const first = gate(),
       calls: string[] = []
@@ -819,7 +820,10 @@ test('two bursts can join one long turn before either wait settles, in admission
     client.steer = async (_, _op, text) => {
       steers.push(text)
       const wait = steers.length === 1 ? first : second
-      return { verdict: wait.promise.then(() => ({ kind: 'shared' as const })) }
+      return {
+        placed: Promise.resolve(true),
+        verdict: wait.promise.then(() => ({ kind: 'shared' as const }))
+      }
     }
     try {
       const push = await feed(r, link)
@@ -920,3 +924,406 @@ test('a failed attachment produces a notice without discarding the other members
     assert.ok(sent.includes('context after → before\nafter'))
     assert.equal(r.state.seen.length, 3)
   }))
+
+for (const failure of ['stop', 'expired'] as const)
+  test('reply interruption keeps every member and skips independent replies: ' + failure, () =>
+    fixture(async (r, link) => {
+      const entered = gate(),
+        ready = gate()
+      const calls: string[] = []
+      const client = r.bridge.client
+      client.ask = async (_, _text, _s, _observer, active) => {
+        active!.accepted('original')
+        entered.release()
+        await ready.promise
+        return { text: 'original', page: undefined }
+      }
+      client.steer = async (_, _op, _text, _s, _live, claim) => {
+        await claim!()
+        ready.release()
+        return {
+          placed: Promise.resolve(false),
+          verdict: Promise.resolve({
+            kind: 'own' as const,
+            answer: { text: 'independent', page: undefined }
+          })
+        }
+      }
+      link.text = async (text, s) => {
+        calls.push(text)
+        if (failure === 'expired') throw new Expired()
+        await new Promise((_, reject) =>
+          s.addEventListener('abort', () => reject(s.reason), { once: true })
+        )
+      }
+      try {
+        const push = await feed(r, link)
+        await push(message('one'), message('two'))
+        await entered.promise
+        await push(message('three'), message('four'))
+        await until(() => calls.length > 0)
+        if (failure === 'expired') await until(() => r.mode === 'expired')
+        await r.stop()
+        assert.deepEqual(calls, ['original'])
+        assert.deepEqual(r.state.seen, [])
+        assert.deepEqual(
+          r.state.pending.map((j) => [j.id, j.started]),
+          ['one', 'two', 'three', 'four'].map((id) => [id, true])
+        )
+      } finally {
+        ready.release()
+      }
+    })
+  )
+
+test('a failed target check notifies the last member once and leaves the next group intact', () =>
+  fixture(async (r, link, sent) => {
+    const first = gate()
+    let checks = 0
+    const target = r.bridge.target.bind(r.bridge)
+    r.bridge.target = async (...args) => {
+      if (!checks++) {
+        await first.promise
+        throw Error('no-chat')
+      }
+      return target(...args)
+    }
+    r.bridge.client.ask = async (_, text) => ({ text, page: undefined })
+    const push = await feed(r, link)
+    try {
+      await push(message('one'), message('two'), message('three'))
+      await until(() => checks === 1)
+      await push(message('next'))
+    } finally {
+      first.release()
+    }
+    await until(() => !r.state.pending.length)
+    assert.deepEqual(sent, ['context three → ' + describe(Error('no-chat'))[1], 'context next → next'])
+  }))
+
+test('queued refresh failure has one notice per group and rechecks the next group', () =>
+  fixture(async (r, link, sent) => {
+    const blocked = gate()
+    const edit = r.bridge.queue.run('Alpha', () => blocked.promise)
+    let calls = 0
+    r.bridge.client.bots = async () => (++calls === 2 ? [] : bots)
+    r.bridge.client.ask = async (_, text) => ({ text, page: undefined })
+    const push = await feed(r, link)
+    try {
+      await push(...['one', 'two', '/help', 'later'].map(message))
+      await until(() => r.state.pending.filter((job) => job.botId).length === 3)
+    } finally {
+      blocked.release()
+      await edit
+    }
+    await until(() => !r.state.pending.length)
+    assert.deepEqual(
+      sent.filter((t) => !t.startsWith('context /help')),
+      ['context two → ' + describe(Error('target-changed'))[1], 'context later → later']
+    )
+  }))
+
+test('independent then shared waits never move a reply context or interim answer onto the opener', () =>
+  fixture(async (r, link, sent) => {
+    const client = r.bridge.client
+    const finish = gate(),
+      verdict = gate()
+    const steered: string[] = []
+    let joined: string[] | undefined
+    client.ask = async (_, _text, _s, _o, active) => {
+      active!.accepted('opener')
+      await finish.promise
+      joined = await active!.closed()
+      return { text: 'main', page: undefined }
+    }
+    client.steer = async (_, _op, text, _s, _live, claim) => {
+      await claim!()
+      steered.push(text)
+      return {
+        placed: Promise.resolve(true),
+        verdict:
+          text === 'one'
+            ? verdict.promise.then(() => ({
+                kind: 'own' as const,
+                answer: { text: 'interim', page: undefined }
+              }))
+            : Promise.resolve({ kind: 'shared' as const })
+      }
+    }
+    try {
+      const push = await feed(r, link)
+      await push(message('main'))
+      await until(() => !!r.state.pending[0]?.started)
+      await push(message('one'))
+      await until(() => steered.length === 1)
+      await push(message('two'))
+      await until(() => steered.length === 2)
+      finish.release()
+      verdict.release()
+      await until(() => !r.state.pending.length)
+      assert.deepEqual(joined, [])
+      assert.deepEqual(sent, [
+        'context main → main',
+        'context two → ' + describe(Error('shared-turn'))[1]
+      ])
+    } finally {
+      finish.release()
+      verdict.release()
+    }
+  }))
+
+test('an unresolved refusal cannot be overtaken by a later follow-up', () =>
+  fixture(async (r, link, sent) => {
+    const verdict = gate(),
+      finish = gate()
+    const steered: string[] = []
+    const client = r.bridge.client
+    client.ask = async (_, text, _s, _o, active) => {
+      if (text === 'main') {
+        active!.accepted('op')
+        await finish.promise
+      }
+      return { text, page: undefined }
+    }
+    client.steer = async (_, _op, text, _s, _live, claim) => {
+      await claim!()
+      steered.push(text)
+      return {
+        placed: verdict.promise.then(() => false),
+        verdict: verdict.promise.then(() => ({ kind: 'retry' as const }))
+      }
+    }
+    try {
+      const push = await feed(r, link)
+      await push(message('main'))
+      await until(() => !!r.state.pending[0]?.started)
+      await push(message('one'))
+      await until(() => steered.length === 1)
+      await push(message('two'))
+      await delay(600)
+      assert.deepEqual(steered, ['one'])
+      verdict.release()
+      finish.release()
+      await until(() => !r.state.pending.length)
+      assert.deepEqual(sent, ['context main → main', 'context two → one\ntwo'])
+    } finally {
+      finish.release()
+      verdict.release()
+    }
+  }))
+
+test('retry save failure keeps completed replies and an ordered retry', () =>
+  fixture(async (r, link, sent) => {
+    const client = r.bridge.client
+    const finish = gate(),
+      own = gate()
+    const save = r.save.bind(r)
+    let failed = false,
+      count = 0
+    client.ask = async (_, text, _s, _o, active) => {
+      if (text === 'main') {
+        active!.accepted('op')
+        await finish.promise
+      }
+      return { text, page: undefined }
+    }
+    client.steer = async (_, _op, text, _s, _live, claim) => {
+      await claim!()
+      count++
+      if (text === 'one')
+        return {
+          placed: Promise.resolve(true),
+          verdict: own.promise.then(() => ({
+            kind: 'own' as const,
+            answer: { text: 'separate', page: undefined }
+          }))
+        }
+      r.save = async () => {
+        if (!failed && !r.state.pending.find((j) => j.id === 'two')?.started) {
+          failed = true
+          throw Error('disk')
+        }
+        await save()
+      }
+      return { placed: Promise.resolve(false), verdict: Promise.resolve({ kind: 'retry' as const }) }
+    }
+    try {
+      const push = await feed(r, link)
+      await push(message('main'))
+      await until(() => !!r.state.pending[0]?.started)
+      await push(message('one'))
+      await until(() => count === 1)
+      await push(message('two'))
+      await until(() => failed)
+      own.release()
+      finish.release()
+      await until(() => !r.state.pending.length)
+      assert.deepEqual(sent, ['context main → main', 'context one → separate', 'context two → two'])
+      assert.ok(r.state.logs.some((l) => l.en.includes('save the queued')))
+    } finally {
+      finish.release()
+      own.release()
+    }
+  }))
+
+test('each running bot accepts follow-ups across other bots and read commands', () =>
+  fixture(async (r, link, sent) => {
+    const finish = gate()
+    const open: string[] = [],
+      steered: string[] = []
+    const client = r.bridge.client
+    client.ask = async (id, text, _s, _o, active) => {
+      open.push(id + '/' + text)
+      active!.accepted('op')
+      await finish.promise
+      return { text: id, page: undefined }
+    }
+    client.steer = async (id, _op, text, _s, _live, claim) => {
+      await claim!()
+      steered.push(id + '/' + text)
+      return {
+        placed: Promise.resolve(true),
+        verdict: finish.promise.then(() => ({ kind: 'shared' as const }))
+      }
+    }
+    try {
+      const push = await feed(r, link)
+      await push(message('start'), message('@Beta other'))
+      await until(() => open.length === 2)
+      await push(...['/status', '@Beta /bots', '/help', 'a', '@Beta b'].map(message))
+      await until(() => steered.length === 2)
+      assert.deepEqual(steered.sort(), ['Alpha/a', 'Beta/b'])
+      assert.equal(sent.length, 3)
+      finish.release()
+      await until(() => !r.state.pending.length)
+      assert.ok(sent.includes('context a → Alpha'))
+      assert.ok(sent.includes('context @Beta b → Beta'))
+      assert.equal(open.length, 2)
+    } finally {
+      finish.release()
+    }
+  }))
+
+test('unexpected steering error logs no payload and an unclaimed retry skips the extra save', () =>
+  fixture(async (r, link, sent) => {
+    const finish = gate()
+    const client = r.bridge.client
+    let saves = 0
+    const save = r.save.bind(r)
+    client.ask = async (_, text, _s, _o, active) => {
+      if (text === 'start') {
+        active!.accepted('original')
+        await finish.promise
+      }
+      return { text, page: undefined }
+    }
+    client.steer = async () => {
+      r.save = () => {
+        saves++
+        return save()
+      }
+      throw Error('private follow-up content')
+    }
+    try {
+      const push = await feed(r, link)
+      await push(message('start'))
+      await until(() => !!r.state.pending[0]?.started)
+      await push(message('next'))
+      await until(() => r.state.logs.some((l) => l.en.includes('Could not submit')))
+      assert.doesNotMatch(JSON.stringify(r.state.logs), /private follow-up content/)
+      assert.equal(saves, 0)
+      finish.release()
+      await until(() => !r.state.pending.length)
+      assert.deepEqual(sent, ['context start → start', 'context next → next'])
+    } finally {
+      finish.release()
+    }
+  }))
+
+test('direct dispatch uses the default claim instead of claiming an empty group', () =>
+  fixture(async (r, link) => {
+    let claims = 0
+    r.bridge.client.ask = async () => ({ text: 'answer', page: undefined })
+    await r.bridge.handle(link, message('hello'), signal, async (jobs) => {
+      assert.equal(jobs, undefined)
+      claims++
+    })
+    assert.equal(claims, 1)
+  }))
+
+test('blank contexts preserve the last useful context even on error and never enable progress', () =>
+  fixture(async (r, link, sent) => {
+    link.credentials.context = 'fallback'
+    const item = { ...message('blank'), context_token: '   ' }
+    delete r.state.bindings.Alpha
+    const push = await feed(r, link)
+    await push(item)
+    assert.equal(link.credentials.context, 'fallback')
+    assert.equal(r.state.pending[0].originalContext, false)
+    await until(() => !r.state.pending.length)
+    assert.deepEqual(sent, ['fallback → ' + describe(Error('no-chat'))[1]])
+  }))
+
+test('partial media failures keep text and good paths in order and explain errors', () =>
+  fixture(async (r, link, sent) => {
+    for (const key of [
+      '缺少附件链接',
+      '附件密钥无效',
+      '附件过大',
+      '拒绝非微信 CDN 地址',
+      '缺少上传地址'
+    ]) {
+      const pair = describe(Error(key))
+      assert.notEqual(pair[0], describe(Error('unknown'))[0])
+      assert.notEqual(pair[1], describe(Error('unknown'))[1])
+    }
+    const prior = globalThis.fetch
+    const item = message('keep')
+    item.item_list.push(
+      ...image('good').item_list,
+      { type: 2, image_item: { media: {} } },
+      ...message('tail').item_list
+    )
+    globalThis.fetch = async () =>
+      new Response(new Uint8Array(crypt(Buffer.from('image'), Buffer.alloc(16))))
+    try {
+      r.bridge.client.ask = async (_, text) => {
+        const lines = text.split('\n')
+        assert.equal(lines[0], 'keep')
+        assert.equal(await readFile(lines[1].split(' · ')[1], 'utf8'), 'image')
+        assert.equal(lines[2], 'tail')
+        return { text: 'answer', page: undefined }
+      }
+      await r.bridge.handle(link, item, signal)
+      assert.deepEqual(sent, [
+        'context keep → ' + describe(Error('缺少附件链接'))[1],
+        'context keep → answer'
+      ])
+    } finally {
+      globalThis.fetch = prior
+    }
+  }))
+
+test('a read boundary survives a refused follow-up returning to the backlog', async () => {
+  const lane = new Inbound('Alpha')
+  const add = (text: string) =>
+    lane.add({ at: 0, text, message: message(text), quotes: [], claim: async () => {} })
+  const first = add('before')
+  const sent = await lane.take(signal, () => true)
+  lane.cut()
+  const second = add('after')
+  lane.pending.unshift(...sent)
+  const retry = await lane.take(signal)
+  assert.deepEqual(
+    retry.map((m) => m.text),
+    ['before']
+  )
+  lane.finish(retry)
+  const tail = await lane.take(signal)
+  assert.deepEqual(
+    tail.map((m) => m.text),
+    ['after']
+  )
+  lane.finish(tail)
+  await Promise.all([first, second])
+})

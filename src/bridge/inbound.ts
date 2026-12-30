@@ -1,4 +1,4 @@
-import type { Incoming } from '../ilink/client.ts'
+import { Expired, type Incoming } from '../ilink/client.ts'
 import type { State } from './config.ts'
 
 export type Job = State['pending'][number]
@@ -12,6 +12,8 @@ export interface Input {
   rendered?: string
 }
 export type Member = Input & {
+  boundary?: boolean
+  warning?: string
   bytes: number
   resolve: () => void
   reject: (error: unknown) => void
@@ -27,7 +29,7 @@ export function windowFor(items: Member[], steering: boolean) {
   for (const item of items) {
     if (count && bytes + item.bytes > maxBytes) break
     bytes += item.bytes
-    if (++count === maxCount) break
+    if (++count === maxCount || item.boundary) break
   }
   const last = items[count - 1]
   const mediaOnly =
@@ -38,16 +40,21 @@ export function windowFor(items: Member[], steering: boolean) {
   const until = Math.min(items[0].at + 2500, last.at + (mediaOnly && !steering ? 800 : 500))
   return {
     count,
-    until: count < items.length || count === maxCount || bytes >= maxBytes ? 0 : until
+    until: last.boundary || count < items.length || count === maxCount || bytes >= maxBytes ? 0 : until
   }
 }
 
-// One contiguous run of ordinary messages reserves one slot in the bot FIFO.
-// A command or a different destination permanently closes it to new arrivals.
+export function interrupted(error: unknown) {
+  return error instanceof Expired || (error instanceof Error && error.name === 'AbortError')
+}
+
+// One slot per bot until a write command or a default bot change closes it.
+// Cutting a group preserves the bot's ability to accept later follow-ups.
 export class Inbound {
   botId: string
   pending: Member[] = []
   private unsettled = new Set<Member>()
+  private latest?: Member
   private wake?: () => void
   private sealed = false
   constructor(botId: string) {
@@ -58,10 +65,17 @@ export class Inbound {
       const bytes =
         Buffer.byteLength(JSON.stringify(input.message)) + Buffer.byteLength(input.quotes.join('\n'))
       const item = { ...input, bytes, resolve, reject }
+      this.latest = item
       this.unsettled.add(item)
       this.pending.push(item)
       this.wake?.()
     })
+  }
+  cut() {
+    // The latest group may already be awaiting --now and return to the
+    // front on refusal. Its boundary must survive that round trip.
+    if (this.latest) this.latest.boundary = true
+    this.wake?.()
   }
   seal() {
     this.sealed = true
@@ -75,7 +89,7 @@ export class Inbound {
   async take(signal: AbortSignal, steering?: () => boolean) {
     while (true) {
       signal.throwIfAborted()
-      if (steering && !steering()) return []
+      if (steering && (this.sealed || !steering())) return []
       let ms: number | undefined
       if (this.pending.length) {
         const { count, until } = windowFor(this.pending, !!steering)
@@ -97,12 +111,14 @@ export class Inbound {
   }
   finish(batch: Member[], error?: unknown) {
     for (const member of batch) {
-      this.unsettled.delete(member)
+      if (!this.unsettled.delete(member)) continue
+      if (this.latest === member) this.latest = undefined
       if (error && member === batch.at(-1)) member.reject(error)
       else member.resolve()
     }
   }
-  fail(error: unknown) {
+  fail(error: unknown, aborted = false) {
+    if (!aborted && !interrupted(error)) return this.finish([...this.unsettled], error)
     for (const item of this.unsettled) item.reject(error)
     this.unsettled.clear()
   }

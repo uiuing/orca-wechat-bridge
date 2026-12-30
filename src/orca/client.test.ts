@@ -555,3 +555,37 @@ test('steer checks the current opener and refuses a replaced receipt', async () 
   )
   assert.equal(sends, 1)
 })
+
+test('steering waits for attributed placement before admitting a later burst', async () => {
+  for (const stage of ['queued', 'submitted', 'turn_running']) {
+    let waits = 0
+    const client = new Orca(async (args) => {
+      if (args[1] === 'read') return { kind: 'chat', orcaSessionId: 'chat', entries: [] }
+      if (args[1] === 'send')
+        return {
+          status: 'accepted',
+          receipt: {
+            requestId: 'r',
+            kind: 'chat',
+            orcaSessionId: 'chat',
+            chat: { sessionId: 'chat', operationId: 'follow' }
+          }
+        }
+      assert.equal(args[2], 'r')
+      assert.equal(args.at(-1), waits ? '300' : '1')
+      if (!waits++) return { requestId: 'r', status: 'timed_out', stage }
+      return { requestId: 'r', status: 'unproven' }
+    })
+    client.history = async () => ({
+      working: true,
+      fence: 1,
+      items: [],
+      latestTurn: { turn: { turnId: 't', state: 'running', userItemId: 'orca:main' } }
+    })
+    const attempt = await client.steer('chat', 'main', 'follow', s, () => true)
+    assert.ok(attempt)
+    assert.equal(await attempt.placed, stage === 'turn_running')
+    if (stage === 'turn_running') await assert.rejects(attempt.verdict, /reply-unverified/)
+    else assert.deepEqual(await attempt.verdict, { kind: 'retry' })
+  }
+})

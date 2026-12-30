@@ -149,6 +149,13 @@ const messages: Record<string, [string, string]> = {
     '微信已绑定，请先在微信中解除原绑定。',
     'Unlink the existing account in WeChat first.'
   ],
+  缺少附件链接: ['微信未提供附件链接。', 'WeChat did not provide an attachment link.'],
+  附件密钥无效: ['无法解密微信附件。', 'Could not decrypt the WeChat attachment.'],
+  附件过大: ['微信附件超过 32 MiB。', 'WeChat attachment exceeds 32 MiB.'],
+  超过大小限制: ['响应超过大小限制。', 'Response exceeds the size limit.'],
+  响应为空: ['未收到响应内容。', 'The response was empty.'],
+  '拒绝非微信 CDN 地址': ['已拒绝非微信 CDN 的附件地址。', 'Attachment URL is outside the WeChat CDN.'],
+  缺少上传地址: ['微信未提供上传地址。', 'WeChat did not provide an upload URL.'],
   附件下载失败: ['附件下载失败。', 'Could not download the attachment.'],
   微信附件上传失败: ['附件上传失败。', 'Could not upload the attachment.']
 }

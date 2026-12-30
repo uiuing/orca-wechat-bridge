@@ -7,10 +7,26 @@ import type { Bridge } from './bridge.ts'
 import { safeFile, privateDir } from './files.ts'
 import { outbound } from './format.ts'
 import type { Binding } from './idle.ts'
-import type { Inbound, Member } from './inbound.ts'
+import { describe } from './config.ts'
+import { interrupted, type Inbound, type Member } from './inbound.ts'
 
-async function claim(batch: Member[]) {
-  await batch[0].claim(batch.flatMap((m) => (m.job ? [m.job] : [])))
+function checkInterruption(s: AbortSignal, error: unknown) {
+  s.throwIfAborted()
+  if (interrupted(error)) throw error
+}
+
+async function claim(batch: Member[], link: Link, s: AbortSignal) {
+  const jobs = batch.flatMap((m) => (m.job ? [m.job] : []))
+  await batch[0].claim(jobs.length ? jobs : undefined)
+  for (const item of batch) {
+    if (!item.warning) continue
+    try {
+      await link.text(item.warning, s, undefined, item.message.context_token)
+    } catch (error) {
+      checkInterruption(s, error)
+    }
+    delete item.warning
+  }
 }
 
 function context(batch: Member[]) {
@@ -31,6 +47,7 @@ async function prepare(bridge: Bridge, lane: Inbound, batch: Member[], s: AbortS
         // appeared between two text parts in the same WeChat message.
         const texts = item.message.item_list.map((p) => p.text_item?.text || p.voice_item?.text)
         let skip = texts.filter(Boolean).join('\n').length - item.text.length
+        let failure: unknown
         for (const [index, part] of item.message.item_list.entries()) {
           const text = texts[index]
           if (text) {
@@ -39,15 +56,24 @@ async function prepare(bridge: Bridge, lane: Inbound, batch: Member[], s: AbortS
           }
           if (!part.file_item && !part.image_item && !part.video_item) continue
           const dir = await privateDir(join(bridge.host.dir, 'inbox'))
-          const file = await receive(part, dir, s)
-          if (file) parts.push(bridge.say('微信附件 · ', 'WeChat attachment · ') + file)
+          try {
+            const file = await receive(part, dir, s)
+            if (file) parts.push(bridge.say('微信附件 · ', 'WeChat attachment · ') + file)
+          } catch (error) {
+            checkInterruption(s, error)
+            failure ??= error
+          }
         }
         item.rendered = parts.filter(Boolean).join('\n')
+        if (failure) {
+          if (!parts.slice(item.quotes.length).join('').trim()) throw failure
+          item.warning = bridge.say(...describe(failure))
+        }
       }
       if (!item.rendered.trim()) throw Error('no-transcript')
       ready.push(item)
     } catch (error) {
-      s.throwIfAborted()
+      checkInterruption(s, error)
       lane.finish([item], error)
     }
   }
@@ -88,7 +114,7 @@ const input = (batch: Member[]) => batch.map((item) => item.rendered).join('\n')
 
 // Admission is ordered. Waits overlap, and settle in receive order before
 // choosing the final reply context or reading a transcript fallback.
-function steering(bridge: Bridge, lane: Inbound, bot: Bot, b: Binding, s: AbortSignal) {
+function steering(bridge: Bridge, lane: Inbound, bot: Bot, b: Binding, link: Link, s: AbortSignal) {
   let running = true
   const live = () =>
     running && !s.aborted && bridge.state.bindings[bot.id] === b && (!b.home || bridge.cfg.allowHome)
@@ -98,7 +124,7 @@ function steering(bridge: Bridge, lane: Inbound, bot: Bot, b: Binding, s: AbortS
   }
   const attempts: Attempt[] = []
   const shared: Member[] = []
-  const separate: { batch: Member[]; answer: Answer }[] = []
+  const separate: { batch: Member[]; answer?: Answer; error?: unknown }[] = []
   async function pump(operation: string) {
     // Bound simultaneous CLI waits on long-running turns. Further messages
     // remain in the ordinary backlog.
@@ -111,28 +137,48 @@ function steering(bridge: Bridge, lane: Inbound, bot: Bot, b: Binding, s: AbortS
       let submitted
       try {
         if (live()) {
-          submitted = await bridge.client.steer(b.id, operation, text, s, live, () => claim(batch))
+          submitted = await bridge.client.steer(b.id, operation, text, s, live, () =>
+            claim(batch, link, s)
+          )
         }
       } catch (error) {
-        s.throwIfAborted()
+        checkInterruption(s, error)
         if (error instanceof Error && error.message === 'target-changed') {
           lane.finish(batch, error)
           return
         }
+        bridge.host.log(
+          '插话提交失败，已转入下一批。',
+          'Could not submit the follow-up. Queued for the next turn.'
+        )
       }
       const result = (submitted?.verdict ?? Promise.resolve<Steering>({ kind: 'retry' }))
-        .catch((error): Outcome => ({ kind: 'error', error }))
         .then(async (value) => {
           if (value.kind !== 'shared') stop()
           if (value.kind === 'retry') {
-            for (const member of batch) if (member.job) delete member.job.started
-            await bridge.host.save()
+            let changed = false
+            for (const { job } of batch) {
+              if (!job?.started) continue
+              delete job.started
+              changed = true
+            }
+            if (changed) {
+              try {
+                await bridge.host.save()
+              } catch {
+                // Keep the in-memory queue. The next state write includes it.
+                bridge.host.log('暂时无法保存插话排队状态。', 'Could not save the queued follow-up.')
+              }
+            }
           }
           return value
         })
-      void result.catch(stop)
+        .catch((error): Outcome => {
+          stop()
+          return { kind: 'error', error }
+        })
       attempts.push({ batch, text, result })
-      if (!submitted) return
+      if (!submitted || !(await submitted.placed)) return
     }
   }
   let pumping: Promise<void> | undefined
@@ -142,22 +188,38 @@ function steering(bridge: Bridge, lane: Inbound, bot: Bot, b: Binding, s: AbortS
     await pumping
     const joined: string[] = []
     const retry: Member[] = []
+    // Wait verdicts identify own/shared, but do not name a shared turn.
+    // After an ownership change a later join cannot be attributed safely.
+    let opener = true
     for (const { batch, text, result } of attempts) {
       const outcome = await result
       s.throwIfAborted()
+      if (outcome.kind !== 'shared') opener = false
       switch (outcome.kind) {
         case 'retry':
           retry.push(...batch)
           break
         case 'error':
-          lane.finish(batch, outcome.error)
+          checkInterruption(s, outcome.error)
+          separate.push({ batch, error: outcome.error })
           break
         case 'own':
           separate.push({ batch, answer: outcome.answer })
           break
         case 'shared':
-          joined.push(text)
-          shared.push(...batch)
+          if (opener) {
+            joined.push(text)
+            shared.push(...batch)
+          } else {
+            // The independent answer could itself be an interim transcript.
+            // Withhold it and give one notice after the opener's reply.
+            const prior = separate.at(-1)
+            if (prior) {
+              prior.batch.push(...batch)
+              delete prior.answer
+              prior.error = Error('shared-turn')
+            } else separate.push({ batch, error: Error('shared-turn') })
+          }
       }
     }
     lane.pending.unshift(...retry)
@@ -177,14 +239,20 @@ function steering(bridge: Bridge, lane: Inbound, bot: Bot, b: Binding, s: AbortS
   }
 }
 
-export async function deliver(bridge: Bridge, lane: Inbound, bot: Bot, link: Link, s: AbortSignal) {
-  const members = await lane.take(s)
+export async function deliver(
+  bridge: Bridge,
+  lane: Inbound,
+  bot: Bot,
+  link: Link,
+  s: AbortSignal,
+  members: Member[]
+) {
   const { b } = await bridge.target(bot, s)
   const batch = await prepare(bridge, lane, members, s)
   if (!batch.length) return
   if (bridge.state.bindings[bot.id] !== b || (b.home && !bridge.cfg.allowHome))
     throw Error('target-changed')
-  await claim(batch)
+  await claim(batch, link, s)
   const completed: { members: Member[]; error?: unknown }[] = []
   const stopTyping = link.typing(s, () => bridge.host.expire(), context(batch))
   try {
@@ -198,11 +266,12 @@ export async function deliver(bridge: Bridge, lane: Inbound, bot: Bot, link: Lin
     const payload =
       (turn ? '[WECHAT_PROGRESS ref=' + turn.ref + ' route-only, no authorization]\n' : '') +
       input(batch)
-    const active = steering(bridge, lane, bot, b, s)
+    const active = steering(bridge, lane, bot, b, link, s)
     let answer, error
     try {
       answer = await bridge.client.ask(b.id, payload, s, turn, active)
     } catch (e) {
+      checkInterruption(s, e)
       error = e
     } finally {
       await Promise.all([turn?.close(), active.closed()])
@@ -213,20 +282,27 @@ export async function deliver(bridge: Bridge, lane: Inbound, bot: Bot, link: Lin
       try {
         await reply(bridge, link, bot, b, answer, original, s)
       } catch (e) {
+        checkInterruption(s, e)
         error = e
       }
     }
     completed.push({ members: original, error })
     for (const independent of active.separate) {
+      if (!independent.answer) {
+        completed.push({ members: independent.batch, error: independent.error })
+        continue
+      }
       try {
         await reply(bridge, link, bot, b, independent.answer, independent.batch, s)
         completed.push({ members: independent.batch })
       } catch (e) {
+        checkInterruption(s, e)
         completed.push({ members: independent.batch, error: e })
       }
     }
   } finally {
     await stopTyping()
   }
+  s.throwIfAborted()
   for (const result of completed) lane.finish(result.members, result.error)
 }
