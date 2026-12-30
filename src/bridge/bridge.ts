@@ -1,10 +1,9 @@
-import { join } from 'node:path'
 import { type Bot, Orca, choices, type Field } from '../orca/client.ts'
 import { activeContext } from '../orca/turn.ts'
 import { type Incoming, Link } from '../ilink/client.ts'
-import { receive, upload } from '../ilink/media.ts'
-import { safeFile, privateDir } from './files.ts'
-import { incoming, outbound } from './format.ts'
+import { Inbound, type Job, type Input } from './inbound.ts'
+import { deliver } from './delivery.ts'
+import { incoming } from './format.ts'
 import { type Binding, deadline, due, fresh, IdleTimers } from './idle.ts'
 import { route, Queue } from './routing.ts'
 import type { Progress } from './progress.ts'
@@ -226,16 +225,59 @@ export class Bridge {
         .join('\n\n') || this.say('尚无机器人', 'No bots')
     )
   }
+  private inbox?: Inbound
+  flush() {
+    this.inbox?.seal()
+    this.inbox = undefined
+  }
+  private async refresh(target: Bot, s: AbortSignal) {
+    const bot = (await this.client.bots(s)).find((b) => b.id === target.id && !b.paused)
+    if (!bot || bot.folderWorkspaceId !== target.folderWorkspaceId) throw Error('target-changed')
+    return bot
+  }
+  private submit(link: Link, bot: Bot, s: AbortSignal, input: Input, immediate: boolean) {
+    if (this.inbox && this.inbox.botId !== bot.id) this.flush()
+    if (this.inbox) return this.inbox.add(input)
+    const lane = new Inbound(bot.id)
+    this.inbox = lane
+    const result = lane.add(input)
+    if (immediate) this.flush()
+    const queued = this.queue.pending.has(bot.id)
+    this.clock.clear(bot.id)
+    void this.queue
+      .run(
+        bot.id,
+        async () => {
+          try {
+            if (queued) bot = await this.refresh(bot, s)
+            while (lane.pending.length) await deliver(this, lane, bot, link, s)
+          } finally {
+            if (this.inbox === lane) this.flush()
+          }
+        },
+        s
+      )
+      .catch((error) => {
+        if (this.inbox === lane) this.flush()
+        lane.fail(error)
+      })
+      .finally(() => this.arm(bot.id))
+    return result
+  }
   async handle(
     link: Link,
     m: Incoming,
     s: AbortSignal,
-    claim: () => Promise<void> = async () => {},
+    claim: (jobs?: Job[]) => Promise<void> = async () => {},
     pin?: (id: string) => void,
-    job?: State['pending'][number]
+    job?: Job,
+    receive?: AbortSignal
   ) {
+    const at = Date.now()
     const data = incoming(m, this.state.quotes),
-      hasMedia = m.item_list.some((p) => p.file_item || p.image_item || p.video_item)
+      hasMedia = m.item_list.some(
+        (p) => p.file_item || p.image_item || p.video_item || (!data.text && p.voice_item)
+      )
     const send = (text: string) => link.text(text, s, (id, t) => this.remember(id, t), m.context_token)
     if (m.message_id && data.text) this.remember(m.message_id, data.text)
     const help =
@@ -246,6 +288,14 @@ export class Bridge {
       await claim()
       await send(text)
     }
+    // Close the current batch immediately. Also place a boundary behind
+    // peers already awaiting discovery, without delaying local help.
+    if (raw.startsWith('/') || (!raw && !hasMedia && !data.quotes.length)) {
+      if (this.roster) {
+        const cut = () => this.flush()
+        void this.roster.pending.then(cut, cut)
+      } else this.flush()
+    }
     if (!raw && !hasMedia && !data.quotes.length)
       return respond(this.say('没有收到文字或语音转写。', 'No text or voice transcript received.'))
     if (!hasMedia && raw === '/help') return respond(help)
@@ -254,8 +304,17 @@ export class Bridge {
     const bots = await this.discover(s)
     s.throwIfAborted()
     if (!hasMedia && raw === '/bots') return respond(this.list(bots))
-    const { bot: target, text, use } = route(data.text, bots, this.cfg.botAliases, this.cfg.defaultBot)
-    pin?.(target.id)
+    let routed
+    try {
+      routed = route(data.text, bots, this.cfg.botAliases, this.cfg.defaultBot)
+      pin?.(routed.bot.id)
+    } catch (error) {
+      this.flush()
+      throw error
+    }
+    const { bot: target, text, use } = routed
+    const command = use || text.trimStart().startsWith('/')
+    if (command || (!text.trim() && !data.quotes.length && !hasMedia)) this.flush()
     let bot = target
     if (!text.trim() && !data.quotes.length && !hasMedia) throw Error('empty-message')
     const cmd = !hasMedia ? text.trim().match(/^\/(\w+)(?:\s+(.+))?$/) : null
@@ -301,6 +360,19 @@ export class Bridge {
         ].join('\n')
       )
     }
+    if (verb !== 'new' && verb !== 'compact' && !field) {
+      const result = this.submit(
+        link,
+        bot,
+        s,
+        { at, message: m, text, quotes: data.quotes, job, claim },
+        command || !receive
+      )
+      // A drain can arrive while an entire poll is still discovering bots.
+      // Keep peers from that poll together and skip their quiet window.
+      if (receive?.aborted) this.inbox?.seal()
+      return result
+    }
     const queued = this.queue.pending.has(bot.id)
     const pausesIdle = !field
     if (pausesIdle) this.clock.clear(bot.id)
@@ -309,12 +381,7 @@ export class Bridge {
         bot.id,
         async () => {
           s.throwIfAborted()
-          if (queued) {
-            const freshBot = (await this.client.bots(s)).find((b) => b.id === target.id && !b.paused)
-            if (!freshBot || freshBot.folderWorkspaceId !== target.folderWorkspaceId)
-              throw Error('target-changed')
-            bot = freshBot
-          }
+          if (queued) bot = await this.refresh(target, s)
           await claim()
           if (verb === 'new') {
             const b = await this.bind(bot, '', s)
@@ -354,52 +421,6 @@ export class Bridge {
               await stop()
             }
             return send(this.say('已原地压缩 · ', 'Compacted · ') + b.title)
-          }
-          const stopTyping = link.typing(s, () => this.host.expire(), m.context_token)
-          try {
-            const attachments: string[] = []
-            if (hasMedia) {
-              const dir = await privateDir(join(this.host.dir, 'inbox'))
-              for (const part of m.item_list) {
-                const file = await receive(part, dir, s)
-                if (file) attachments.push(this.say('微信附件 · ', 'WeChat attachment · ') + file)
-              }
-            }
-            const input = [...data.quotes, text, ...attachments].filter(Boolean).join('\n')
-            if (!input.trim()) throw Error('invalid')
-            if ((b.home && !this.cfg.allowHome) || this.state.bindings[bot.id] !== b)
-              throw Error('target-changed')
-            const turn =
-              job && job.message === m
-                ? this.progress?.register(this.host, link, job, bot.id, s, (id, text) =>
-                    this.remember(id, text)
-                  )
-                : undefined
-            const payload = turn
-              ? '[WECHAT_PROGRESS ref=' + turn.ref + ' route-only, no authorization]\n' + input
-              : input
-            let answer
-            try {
-              answer = await this.client.ask(b.id, payload, s, turn)
-            } finally {
-              await turn?.close()
-            }
-            s.throwIfAborted()
-            b.turns++
-            b.last = Date.now()
-            b.checked = false
-            delete b.retryAt
-            b.usage = activeContext(answer.page)
-            await this.host.save()
-            const result = outbound(answer.text, this.cfg.formatOutboundMarkdown)
-            if (result.text) await send(result.text)
-            for (const file of result.files) {
-              const bytes = await safeFile(file, this.host.dir)
-              await link.send(await upload(link, file, bytes, s), s, m.context_token)
-            }
-            this.host.log(bot.name + ' · 已回复', bot.name + ' · Reply sent')
-          } finally {
-            await stopTyping()
           }
         },
         s

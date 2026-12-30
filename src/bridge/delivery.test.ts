@@ -4,6 +4,8 @@ import { mkdtemp, readFile, rm, mkdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { windowFor, type Member } from './inbound.ts'
+import { crypt } from '../ilink/media.ts'
 import { Runtime, enqueue } from './runtime.ts'
 import { fresh, deadline } from './idle.ts'
 import { Link, type Incoming } from '../ilink/client.ts'
@@ -34,7 +36,7 @@ function gate() {
   return { release, promise }
 }
 async function until(done: () => boolean) {
-  for (let i = 0; i < 200 && !done(); i++) await delay(5)
+  for (let i = 0; i < 600 && !done(); i++) await delay(5)
   assert.ok(done(), 'operation did not settle')
 }
 async function fixture(work: (r: Runtime, link: Link, sent: string[]) => Promise<void>) {
@@ -91,7 +93,7 @@ test('runtime dispatches across bots and read commands, with per-bot FIFO and in
       if (!first) return original(cursor, s)
       first = false
       return {
-        msgs: ['@Alpha slow', '@Alpha later', '@Beta fast', '/HELP', '/BOTS', '@Alpha /STATUS'].map(
+        msgs: ['@Alpha slow', '/HELP', '@Alpha later', '@Beta fast', '/BOTS', '@Alpha /STATUS'].map(
           message
         ),
         get_updates_buf: 'cursor'
@@ -476,4 +478,445 @@ test('restart cannot redirect a queued message to a newly selected bot', () =>
     }
     assert.equal(calls, 0)
     assert.match(sent[0], /Target changed/)
+  }))
+
+const image = (id: string): Incoming => ({
+  ...message(id),
+  item_list: [
+    {
+      type: 2,
+      image_item: {
+        media: {
+          aes_key: Buffer.alloc(16).toString('base64'),
+          encrypt_query_param: id
+        }
+      }
+    }
+  ]
+})
+
+test('burst deadlines renew, shorten on text, cap at 2500ms and bound bytes and count', () => {
+  const part = (m: Incoming, at: number, bytes = 1) => ({ message: m, at, bytes }) as Member
+  const first = part(message('one'), 0)
+  const photo = part(image('pic'), 0)
+  assert.equal(windowFor([first], false).until, 500)
+  assert.equal(windowFor([first, part(message('two'), 400)], false).until, 900)
+  assert.equal(windowFor([photo], false).until, 800)
+  assert.equal(windowFor([photo], true).until, 500)
+  assert.equal(windowFor([photo, part(message('question'), 50)], false).until, 550)
+  const voice = part(
+    { ...message('voice'), item_list: [{ type: 3, voice_item: { text: 'transcript' } }] },
+    0
+  )
+  assert.equal(windowFor([voice], false).until, 800)
+  const stream = Array.from({ length: 7 }, (_, i) => part(message('x'), i * 400))
+  assert.equal(windowFor(stream, false).until, 2500)
+  assert.deepEqual(windowFor(new Array(20).fill(first), false), { count: 16, until: 0 })
+  assert.deepEqual(windowFor([first, part(message('big'), 1, 49152)], false), {
+    count: 1,
+    until: 0
+  })
+})
+
+// Deliver through the runtime poller, including batches arriving in separate responses.
+async function feed(r: Runtime, link: Link) {
+  let push: ((messages: Incoming[]) => void) | undefined
+  link.updates = (_, s) =>
+    new Promise((resolve, reject) => {
+      const abort = () => reject(s.reason)
+      s.addEventListener('abort', abort, { once: true })
+      push = (msgs) => {
+        push = undefined
+        s.removeEventListener('abort', abort)
+        resolve({ msgs })
+      }
+    })
+  const consume = r.consume.bind(r)
+  r.consume = (_, rx, tx) => consume(link, rx, tx)
+  await r.start()
+  return async (...messages: Incoming[]) => {
+    await until(() => !!push)
+    push!(messages)
+    await until(() => !!push)
+  }
+}
+
+test('text bursts across polls keep each quote, claim all once and deduplicate on disk', () =>
+  fixture(async (r, link, sent) => {
+    const calls: string[] = []
+    const claimed: string[][] = []
+    const save = r.save.bind(r)
+    r.save = () => {
+      claimed.push(r.state.pending.filter((job) => job.started).map((job) => job.id))
+      return save()
+    }
+    r.bridge.client.ask = async (_, text) => {
+      const disk = JSON.parse(await readFile(join(r.dir, 'state.json'), 'utf8'))
+      assert.deepEqual(
+        disk.pending.map((job: { started: boolean }) => job.started),
+        [true, true, true]
+      )
+      calls.push(text)
+      return { text: 'answer', page: undefined }
+    }
+    const push = await feed(r, link)
+    const two = message('two')
+    two.item_list[0].ref_msg = { svr_id: 'one' }
+    await push(message('one'))
+    await delay(200)
+    await push(two, message('three'), two)
+    await delay(350)
+    assert.equal(calls.length, 0)
+    await until(() => !r.state.pending.length)
+    await r.stop()
+    assert.deepEqual(calls, ['one\n> one\ntwo\nthree'])
+    assert.deepEqual(sent, ['context three → answer'])
+    assert.deepEqual(
+      claimed.find((ids) => ids.length),
+      ['one', 'two', 'three']
+    )
+    const disk = JSON.parse(await readFile(join(r.dir, 'state.json'), 'utf8'))
+    assert.deepEqual(disk.seen, ['one', 'two', 'three'])
+    assert.deepEqual(disk.pending, [])
+  }))
+
+test('image before text and late image after text preserve input and download order', () =>
+  fixture(async (r, link, sent) => {
+    const original = globalThis.fetch
+    const files: string[] = [],
+      calls: string[] = []
+    globalThis.fetch = async (url) => {
+      const name = new URL(String(url)).searchParams.get('encrypted_query_param')!
+      files.push(name)
+      return new Response(new Uint8Array(crypt(Buffer.from(name), Buffer.alloc(16))))
+    }
+    try {
+      r.bridge.client.ask = async (_, text) => {
+        const values = []
+        for (const line of text.split('\n')) {
+          const file = line.split(' · ')[1]
+          values.push(file ? await readFile(file, 'utf8') : line)
+        }
+        calls.push(values.join(' '))
+        return { text: 'reply', page: undefined }
+      }
+      const push = await feed(r, link)
+      await push(image('first'))
+      await delay(560)
+      assert.deepEqual(files, [])
+      await push(message('who'))
+      await until(() => !r.state.pending.length)
+      await push(message('compare'))
+      await delay(100)
+      await push(image('second'), image('third'))
+      await until(() => !r.state.pending.length)
+      assert.deepEqual(files, ['first', 'second', 'third'])
+      assert.deepEqual(calls, ['first who', 'compare second third'])
+      assert.deepEqual(sent, ['context who → reply', 'context third → reply'])
+    } finally {
+      globalThis.fetch = original
+    }
+  }))
+
+test('drain seals immediately, stop keeps the unclaimed burst for restart', () =>
+  fixture(async (r, link, sent) => {
+    r.bridge.client.ask = async (_, text) => ({ text, page: undefined })
+    const push = await feed(r, link)
+    await push(message('a'), message('b'))
+    await until(() => r.bridge.queue.pending.has('Alpha'))
+    await r.stop()
+    assert.equal(sent.length, 0)
+    assert.deepEqual(
+      r.state.pending.map((j) => j.started),
+      [undefined, undefined]
+    )
+    await r.start()
+    await until(() => r.bridge.queue.pending.has('Alpha'))
+    const now = Date.now()
+    await r.stop(true)
+    await until(() => r.mode === 'paused')
+    assert.ok(Date.now() - now < 450)
+    assert.deepEqual(sent, ['context b → a\nb'])
+  }))
+
+test('commands and bot switches cut batches, preserve /use and prevent steering', () =>
+  fixture(async (r, link, sent) => {
+    const first = gate(),
+      calls: string[] = []
+    let steers = 0
+    r.bridge.client.steer = async () => {
+      steers++
+      return undefined
+    }
+    r.bridge.client.ask = async (id, text, _s, _o, active) => {
+      calls.push(id + '/' + text)
+      active?.accepted('original')
+      if (text === 'first') await first.promise
+      return { text, page: undefined }
+    }
+    r.bridge.client.create = async () => ({
+      id: 'next',
+      home: false,
+      title: 'new',
+      closed: false,
+      lastActivityAt: 0
+    })
+    const push = await feed(r, link)
+    try {
+      await push(message('first'))
+      await until(() => calls.length === 1)
+      await push(
+        ...['/status', 'after', '/new', 'new chat', '@Beta other', 'back', '/use Beta', 'last'].map(
+          message
+        )
+      )
+      await until(() => calls.includes('Beta/last'))
+      assert.ok(sent.some((t) => t.startsWith('context /status')))
+      assert.deepEqual(calls, ['Alpha/first', 'Beta/other', 'Beta/last'])
+      assert.equal(steers, 0)
+    } finally {
+      first.release()
+    }
+    await until(() => !r.state.pending.length)
+    assert.deepEqual(calls.slice(3), ['Alpha/after', 'next/new chat', 'next/back'])
+    assert.equal(r.state.config.defaultBot, 'Beta')
+  }))
+
+// Use the real Orca client and a controlled CLI / journal. A shared wait
+// deliberately settles after the opener's wait, just like a late receipt.
+for (const verdict of ['shared', 'own', 'refused', 'unproven', 'send-refused'] as const)
+  test('running burst through --now: ' + verdict, () =>
+    fixture(async (r, link, sent) => {
+      const finish = gate(),
+        late = gate()
+      const original = globalThis.fetch
+      const calls: { now: boolean; text: string }[] = []
+      const client = r.bridge.client
+      let completed = false,
+        fileReady = false
+      const transcript: { kind: string; role: string; text: string }[] = []
+      const add = (role: string, text: string) => transcript.push({ kind: 'message', role, text })
+      client.history = async () => ({
+        fence: 1,
+        working: !completed,
+        items: [],
+        latestTurn: {
+          itemId: 't',
+          turn: {
+            turnId: 't',
+            userItemId: 'orca:op1',
+            outcome: completed ? 'success' : undefined,
+            state: completed ? 'completed' : 'running'
+          }
+        }
+      })
+      client.run = async (args) => {
+        if (args[1] === 'read')
+          return { kind: 'chat', orcaSessionId: 'Alpha', entries: transcript.slice() }
+        if (args[1] === 'send') {
+          const text = args.find((arg) => arg.startsWith('--text='))!.slice(7)
+          const now = args.includes('--now')
+          if (now && verdict === 'shared') {
+            const file = text.split(' · ')[1].split('\n')[0]
+            fileReady = (await readFile(file, 'utf8')) === 'image'
+          }
+          calls.push({ now, text })
+          if (now && verdict === 'send-refused') throw Error('send-refused')
+          if (!now || verdict === 'shared') add('user', text)
+          return {
+            status: 'accepted',
+            receipt: {
+              kind: 'chat',
+              orcaSessionId: 'Alpha',
+              requestId: 'req' + calls.length,
+              chat: { sessionId: 'Alpha', operationId: 'op' + calls.length }
+            }
+          }
+        }
+        assert.equal(args[1], 'wait')
+        const requestId = args[2]
+        if (requestId === 'req1') {
+          await finish.promise
+          completed = true
+          add('assistant', 'final')
+        } else if (requestId === 'req2') {
+          if (verdict === 'refused' || verdict === 'unproven') return { requestId, status: verdict }
+          await late.promise
+          if (verdict === 'own') {
+            add('user', calls[1].text)
+            add('assistant', 'second')
+          }
+          return { requestId, status: 'done', turn: verdict, outcome: 'success' }
+        } else add('assistant', 'backlog')
+        return { requestId, status: 'done', turn: 'own', outcome: 'success' }
+      }
+      if (verdict === 'shared') {
+        globalThis.fetch = async () =>
+          new Response(new Uint8Array(crypt(Buffer.from('image'), Buffer.alloc(16))))
+        r.state.config.progressUpdates.bots.Alpha = true
+      }
+      try {
+        const push = await feed(r, link)
+        await push(message('first'))
+        await until(() => calls.length === 1)
+        add('assistant', 'interim')
+        if (verdict === 'shared') {
+          await delay(1000)
+          await push(image('late image'))
+        } else await push(message('amend'))
+        await push(message('more'))
+        await until(() => calls.length === 2)
+        assert.equal(calls[0].now, false)
+        assert.equal(calls[1].now, true)
+        assert.doesNotMatch(calls[1].text, /WECHAT_PROGRESS/)
+        assert.match(calls[1].text, /\nmore$/)
+        if (verdict === 'refused' || verdict === 'unproven' || verdict === 'send-refused') {
+          await until(() => !r.state.pending[1].started)
+          await push(message('tail'))
+          await delay(540)
+          assert.equal(calls.length, 2)
+        }
+        finish.release()
+        await until(() => completed)
+        if (verdict === 'shared') {
+          assert.ok(fileReady)
+          assert.deepEqual(sent, [])
+          if (process.platform !== 'win32') assert.match(calls[0].text, /^\[WECHAT_PROGRESS ref=/)
+        }
+        late.release()
+        await until(() => !r.state.pending.length)
+        if (verdict === 'shared') {
+          assert.deepEqual(sent, ['context more → final'])
+          assert.equal(r.state.bindings.Alpha.turns, 1)
+        } else if (verdict === 'own') {
+          assert.deepEqual(sent, ['context first → final', 'context more → second'])
+          assert.equal(calls.length, 2)
+        } else {
+          assert.deepEqual(sent, ['context first → final', 'context tail → backlog'])
+          assert.deepEqual(calls[2], { now: false, text: 'amend\nmore\ntail' })
+        }
+        assert.equal(r.state.seen.length, calls.length === 2 ? 3 : 4)
+      } finally {
+        finish.release()
+        late.release()
+        globalThis.fetch = original
+      }
+    })
+  )
+
+test('two bursts can join one long turn before either wait settles, in admission order', () =>
+  fixture(async (r, link, sent) => {
+    const done = gate(),
+      first = gate(),
+      second = gate()
+    const steers: string[] = []
+    const client = r.bridge.client
+    client.ask = async (_id, _text, _s, _o, active) => {
+      active?.accepted('original')
+      await done.promise
+      return { text: 'joined', page: undefined }
+    }
+    client.steer = async (_, _op, text) => {
+      steers.push(text)
+      const wait = steers.length === 1 ? first : second
+      return { verdict: wait.promise.then(() => ({ kind: 'shared' as const })) }
+    }
+    try {
+      const push = await feed(r, link)
+      await push(message('question'))
+      await until(() => !!r.state.pending[0]?.started)
+      await push(message('one'))
+      await until(() => steers.length === 1)
+      await push(message('two'))
+      await until(() => steers.length === 2)
+      second.release()
+      done.release()
+      await delay(20)
+      assert.deepEqual(sent, [])
+      first.release()
+      await until(() => !r.state.pending.length)
+      assert.deepEqual(steers, ['one', 'two'])
+      assert.deepEqual(sent, ['context two → joined'])
+    } finally {
+      first.release()
+      second.release()
+      done.release()
+    }
+  }))
+
+test('an already busy bot collects ordinary backlog across separate quiet windows', () =>
+  fixture(async (r, link, sent) => {
+    const hold = gate()
+    const edit = r.bridge.queue.run('Alpha', () => hold.promise)
+    const calls: string[] = []
+    r.bridge.client.ask = async (_, text) => {
+      calls.push(text)
+      return { text: 'answer', page: undefined }
+    }
+    try {
+      const push = await feed(r, link)
+      await push(message('old'))
+      await delay(550)
+      await push(message('recent'), message('new'))
+      assert.equal(
+        r.state.pending.some((job) => job.started),
+        false
+      )
+    } finally {
+      hold.release()
+      await edit
+    }
+    await until(() => !r.state.pending.length)
+    assert.deepEqual(calls, ['old\nrecent\nnew'])
+    assert.deepEqual(sent, ['context new → answer'])
+  }))
+
+test('drain during discovery keeps same-poll peers together and help never waits for discovery', () =>
+  fixture(async (r, link, sent) => {
+    const hold = gate()
+    r.bridge.client.bots = async () => {
+      await hold.promise
+      return bots
+    }
+    r.bridge.client.ask = async (_, text) => ({ text, page: undefined })
+    try {
+      const push = await feed(r, link)
+      await push(message('a'), message('b'), message('/help'), message('c'))
+      await until(() => sent.length === 1)
+      assert.match(sent[0], /context \/help/)
+      await r.stop(true)
+    } finally {
+      hold.release()
+    }
+    await until(() => r.mode === 'paused')
+    assert.deepEqual(sent.slice(1), ['context b → a\nb', 'context c → c'])
+  }))
+
+test('a fallback context cannot enable progress for a merged batch', () =>
+  fixture(async (r, link, sent) => {
+    r.state.config.progressUpdates.bots.Alpha = true
+    const last = message('last')
+    delete last.context_token
+    r.bridge.client.ask = async (_, text, _s, observer) => {
+      assert.equal(text, 'one\nlast')
+      assert.equal(observer, undefined)
+      return { text: 'answer', page: undefined }
+    }
+    const push = await feed(r, link)
+    await push(message('one'), last)
+    await until(() => !r.state.pending.length)
+    assert.deepEqual(sent, ['context one → answer'])
+  }))
+
+test('a failed attachment produces a notice without discarding the other members', () =>
+  fixture(async (r, link, sent) => {
+    const bad = image('bad')
+    bad.item_list[0].image_item!.media = {}
+    r.bridge.client.ask = async (_, text) => ({ text, page: undefined })
+    const push = await feed(r, link)
+    await push(message('before'), bad, message('after'))
+    await until(() => !r.state.pending.length)
+    assert.equal(sent.length, 2)
+    assert.ok(sent.includes('context after → before\nafter'))
+    assert.equal(r.state.seen.length, 3)
   }))

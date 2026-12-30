@@ -485,3 +485,73 @@ test('boolean Fast requires support and a matching readback, with no write retri
   await assert.rejects(client.set(provider, 'fast', 'off', s, 'chat'), /fast-unsupported/)
   assert.deepEqual(writes, ['true', 'false'])
 })
+
+test('a shared follow-up selects the opener’s final assistant row and rejects incomplete fallback', () => {
+  const rows = [
+    entry('user', 'start'),
+    entry('assistant', 'interim'),
+    entry('user', 'follow'),
+    entry('assistant', 'final')
+  ]
+  const page: Page = {
+    working: false,
+    fence: 1,
+    items: [
+      { itemId: 'turn', body: { kind: 'turn', userItemId: 'orca:op', outcome: 'success' } },
+      ...rows.map((row, index) => ({
+        itemId: String(index),
+        turnScope: { turnItemId: 'turn' },
+        body: { ...row, blocks: [{ type: 'text', text: row.text }] }
+      })),
+      {
+        itemId: 'other',
+        turnScope: { turnItemId: 'desktop' },
+        body: { ...entry('assistant', 'other'), blocks: [{ type: 'text', text: 'other' }] }
+      }
+    ]
+  }
+  assert.equal(extract([], [], 'start', 'op', page, false, ['follow']), 'final')
+  const partial = { ...page, items: page.items.slice(0, 4) }
+  assert.throws(() => extract([], [], 'start', 'op', partial, false, ['follow']), /reply-unverified/)
+  assert.equal(extract([], rows, 'start', 'op', undefined, false, ['follow']), 'final')
+  assert.throws(
+    () => extract([], rows.slice(0, 2), 'start', 'op', undefined, false, ['follow']),
+    /reply-unverified/
+  )
+  assert.throws(
+    () => extract([], rows, 'start', 'op', undefined, false, ['different']),
+    /reply-unverified/
+  )
+})
+
+test('steer checks the current opener and refuses a replaced receipt', async () => {
+  let sends = 0
+  const client = new Orca(async (args) => {
+    if (args[1] === 'read') return { kind: 'chat', orcaSessionId: 'chat', entries: [] }
+    sends++
+    assert.deepEqual(args.slice(2), ['--id', 'orca_session_id:chat', '--text=--help', '--now'])
+    return {
+      status: 'accepted',
+      receipt: {
+        requestId: 'request',
+        orcaSessionId: 'chat',
+        kind: 'chat',
+        chat: { sessionId: 'replacement', operationId: 'second' }
+      }
+    }
+  })
+  client.history = async () => ({
+    fence: 1,
+    working: true,
+    items: [],
+    latestTurn: { turn: { state: 'running', turnId: 't', userItemId: 'orca:current' } }
+  })
+  assert.equal(await client.steer('chat', 'other', '--help', s, () => true), undefined)
+  assert.equal(await client.steer('chat', 'current', '--help', s, () => false), undefined)
+  assert.equal(sends, 0)
+  await assert.rejects(
+    client.steer('chat', 'current', '--help', s, () => true),
+    /target-changed/
+  )
+  assert.equal(sends, 1)
+})

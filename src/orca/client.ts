@@ -103,6 +103,13 @@ interface TurnObserver {
   accepted(operationId: string): void
   close(): Promise<void>
 }
+export interface RunningTurn {
+  accepted(operation: string): void
+  closed(): Promise<string[]>
+}
+export type Answer = { text: string; page: Page | undefined }
+export type Steering = { kind: 'retry' | 'shared' } | { kind: 'own'; answer: Answer }
+type Receipt = { sessionId: string; operationId: string; requestId: string }
 export class Orca {
   run: typeof command
   rpc: typeof local
@@ -258,13 +265,14 @@ export class Orca {
       )
     )
   }
-  async send(id: string, payload: string, s: AbortSignal, observer?: TurnObserver) {
+  private async submit(id: string, payload: string, s: AbortSignal, now = false): Promise<Receipt> {
     const result = await this.run(
-      ['agent', 'send', '--id', 'orca_session_id:' + id, '--text=' + payload],
+      ['agent', 'send', '--id', 'orca_session_id:' + id, '--text=' + payload, ...(now ? ['--now'] : [])],
       s
     )
     const receipt = result?.receipt
     const chat = receipt?.chat
+    if (now && receipt?.orcaSessionId && receipt.orcaSessionId !== id) throw Error('target-changed')
     if (
       result?.status !== 'accepted' ||
       receipt?.kind !== 'chat' ||
@@ -274,13 +282,13 @@ export class Orca {
       )
     )
       throw Error('send-refused')
-    if (observer) {
-      if (chat.sessionId !== id) {
-        void observer.close()
-        throw Error('send-refused')
-      }
-      observer.accepted(chat.operationId)
+    return {
+      requestId: receipt.requestId,
+      sessionId: chat.sessionId,
+      operationId: chat.operationId
     }
+  }
+  private async wait(id: string, receipt: Receipt, s: AbortSignal) {
     // Cap both elapsed time and the number of timeout verdicts, even on a broken host.
     const deadline = AbortSignal.timeout(2 * 60 * 60 * 1000)
     const live = AbortSignal.any([s, deadline])
@@ -296,11 +304,68 @@ export class Orca {
       if (wait.requestId !== receipt.requestId || (wait.orcaSessionId && wait.orcaSessionId !== id))
         throw Error('target-changed')
       if (wait.status === 'timed_out') continue
+      if (wait.status === 'refused' || wait.status === 'unproven') return 'retry'
       if (wait.status !== 'done' || wait.outcome !== 'success') throw Error('turn-failed')
-      if (wait.turn !== 'own') throw Error('shared-turn')
-      return chat as { sessionId: string; operationId: string }
+      if (wait.turn === 'shared') return 'shared'
+      if (wait.turn !== 'own') throw Error('turn-failed')
+      return 'own'
     }
     throw Error('wait-timeout')
+  }
+  async send(
+    id: string,
+    payload: string,
+    s: AbortSignal,
+    observer?: TurnObserver,
+    running?: RunningTurn
+  ) {
+    const receipt = await this.submit(id, payload, s)
+    if (receipt.sessionId !== id && (observer || running)) {
+      void observer?.close()
+      throw Error('send-refused')
+    }
+    observer?.accepted(receipt.operationId)
+    running?.accepted(receipt.operationId)
+    const verdict = await this.wait(id, receipt, s)
+    if (verdict === 'shared') throw Error('shared-turn')
+    if (verdict !== 'own') throw Error('turn-failed')
+    return { sessionId: receipt.sessionId, operationId: receipt.operationId }
+  }
+  // Serialize admissions, not waits. The host reports done/shared only when
+  // the joined turn ends. A later burst may still steer before then.
+  async steer(
+    id: string,
+    operation: string,
+    text: string,
+    s: AbortSignal,
+    live: () => boolean,
+    claim: () => Promise<void> = async () => {}
+  ) {
+    const prior = await this.read(id, s)
+    const page = await this.history(id, s, 1).catch(() => undefined)
+    if (
+      !live() ||
+      !page?.working ||
+      page.latestTurn?.turn.userItemId !== 'orca:' + operation ||
+      page.latestTurn.turn.state !== 'running'
+    )
+      return
+    await claim()
+    if (!live()) return
+    const receipt = await this.submit(id, text, s, true)
+    if (receipt.sessionId !== id) throw Error('target-changed')
+    return { verdict: this.steeringResult(id, text, prior.entries, receipt, s) }
+  }
+  private async steeringResult(
+    id: string,
+    text: string,
+    prior: Entry[],
+    receipt: Receipt,
+    s: AbortSignal
+  ): Promise<Steering> {
+    const kind = await this.wait(id, receipt, s)
+    if (kind !== 'own') return { kind }
+    return { kind, answer: await this.answer(id, text, prior, receipt, s) }
   }
   private async replyHistory(id: string, op: string, s: AbortSignal) {
     const page = await this.history(id, s).catch(() => undefined)
@@ -318,17 +383,27 @@ export class Orca {
     }
     return page
   }
-  async ask(id: string, text: string, s: AbortSignal, observer?: TurnObserver) {
+  async ask(id: string, text: string, s: AbortSignal, observer?: TurnObserver, running?: RunningTurn) {
     const prior = await this.read(id, s)
-    const receipt = await this.send(id, text, s, observer)
-    // Stop progress as soon as wait returns, before reading the final transcript.
+    const receipt = await this.send(id, text, s, observer, running)
     void observer?.close()
+    const joined = await running?.closed()
+    return this.answer(id, text, prior.entries, receipt, s, joined)
+  }
+  private async answer(
+    id: string,
+    text: string,
+    prior: Entry[],
+    receipt: Pick<Receipt, 'operationId' | 'sessionId'>,
+    s: AbortSignal,
+    joined?: string[]
+  ) {
     const [reply, page] = await Promise.all([
       this.read(id, s),
       this.replyHistory(receipt.sessionId, receipt.operationId, s)
     ])
     return {
-      text: extract(prior.entries, reply.entries, text, receipt.operationId, page, reply.limited),
+      text: extract(prior, reply.entries, text, receipt.operationId, page, reply.limited, joined),
       page
     }
   }

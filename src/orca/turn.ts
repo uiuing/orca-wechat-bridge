@@ -65,12 +65,10 @@ export function journalAnswer(page: Page, operation: string) {
   if (turn.body.outcome !== 'success') throw Error('reply-unverified')
   for (let i = page.items.length - 1; i >= 0; i--) {
     const row = page.items[i]
-    if (
-      row.turnScope?.turnItemId !== turn.itemId ||
-      row.body.kind !== 'message' ||
-      row.body.role !== 'assistant'
-    )
-      continue
+    if (row.turnScope?.turnItemId !== turn.itemId || row.body.kind !== 'message') continue
+    // Do not cross a later user insertion to return a pre-steer interim reply.
+    if (row.body.role === 'user') return
+    if (row.body.role !== 'assistant') continue
     const text = row.body.blocks
       ?.filter((b) => b.type === 'text')
       .map((b) => b.text)
@@ -87,7 +85,8 @@ export function extract(
   payload: string,
   operation: string,
   page?: Page,
-  limited = false
+  limited = false,
+  joined: string[] = []
 ) {
   // The journal connects queued messages to a turn even when identical text
   // already appeared or another user sent a message before the post-read.
@@ -101,7 +100,14 @@ export function extract(
     e.kind === 'message' && e.role === 'user' && e.text === payload && !e.shortened ? [i] : []
   )
   if (anchors.length !== 1) throw Error('reply-unverified')
-  const tail = fresh.slice(anchors[0] + 1)
+  // Transcript fallback must pass every confirmed steer in order. Never
+  // mistake an interim assistant message for the answer before a steer.
+  let tail = fresh.slice(anchors[0] + 1)
+  for (const text of joined) {
+    const index = tail.findIndex((e) => e.kind === 'message' && e.role === 'user')
+    if (index < 0 || tail[index].shortened || tail[index].text !== text) throw Error('reply-unverified')
+    tail = tail.slice(index + 1)
+  }
   const next = tail.findIndex((e) => e.kind === 'message' && e.role === 'user')
   const turn = next < 0 ? tail : tail.slice(0, next)
   const reply = turn.filter((e) => e.kind === 'message' && e.role === 'assistant' && e.text).at(-1)

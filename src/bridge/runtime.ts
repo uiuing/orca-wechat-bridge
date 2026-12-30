@@ -257,11 +257,14 @@ export class Runtime {
   }
   async consume(link: Link, receive: AbortSignal, send: AbortSignal) {
     const incoming = AbortSignal.any([receive, send])
+    const flush = () => this.bridge.flush()
+    incoming.addEventListener('abort', flush, { once: true })
     const delivery = this.deliver(link, incoming, send)
     const polling = this.poll(link, incoming).finally(() => this.wake?.())
     try {
       await Promise.all([delivery, polling])
     } finally {
+      incoming.removeEventListener('abort', flush)
       this.receiver?.abort()
       void this.disableProgress()
       this.delivery?.abort()
@@ -269,13 +272,18 @@ export class Runtime {
       await Promise.allSettled([delivery, polling])
     }
   }
-  private async deliverOne(link: Link, job: State['pending'][number], signal: AbortSignal) {
-    const claim = async () => {
+  private async deliverOne(
+    link: Link,
+    job: State['pending'][number],
+    signal: AbortSignal,
+    receive: AbortSignal
+  ) {
+    const claim = async (jobs = [job]) => {
       signal.throwIfAborted()
       // Claim only after reaching the head of the target bot's queue. A stopped
       // worker can still resume messages that never began dispatch.
-      if (job.started) return
-      job.started = true
+      if (jobs.every((j) => j.started)) return
+      for (const j of jobs) j.started = true
       this.log('收到微信消息', 'WeChat message received')
       await this.save()
       signal.throwIfAborted()
@@ -295,7 +303,8 @@ export class Runtime {
             if (job.botId && job.botId !== botId) throw Error('target-changed')
             job.botId = botId
           },
-          job
+          job,
+          receive
         )
       } catch (e) {
         if (e instanceof Expired) {
@@ -325,7 +334,7 @@ export class Runtime {
         if (failure) throw failure
         for (const job of this.state.pending) {
           if (active.has(job.id)) continue
-          const work = this.deliverOne(link, job, send)
+          const work = this.deliverOne(link, job, send, receive)
             .catch((error) => {
               failure = error
             })

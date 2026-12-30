@@ -131,6 +131,7 @@ const messages: Record<string, [string, string]> = {
   'duplicate-alias': ['别名重复，请修改后再保存。', 'Duplicate alias. Use a different name.'],
   'wait-timeout': ['本轮等待已超时，请在 Orca 查看进度。', 'Wait timed out. Check progress in Orca.'],
   'use-name': ['请发送 /use 机器人名称。', 'Send /use followed by the bot name.'],
+  'no-transcript': ['没有收到文字或语音转写。', 'No text or voice transcript received.'],
   'empty-message': ['请在机器人名称后输入消息。', 'Enter a message after the bot name.'],
   附件大小超限: ['附件不能为空且不能超过 32 MiB。', 'Files must be non-empty and at most 32 MiB.'],
   busy: ['机器人正忙，请稍后重试。', 'Bot busy. Try again later.'],
