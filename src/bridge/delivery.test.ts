@@ -46,6 +46,7 @@ async function until(done: () => boolean) {
 async function fixture(work: (r: Runtime, link: Link, sent: string[]) => Promise<void>) {
   const dir = await mkdtemp(join(tmpdir(), 'wx-delivery-'))
   const r = new Runtime(dir)
+  r.hostLanguage = 'en-US'
   r.state.credentials = { owner: 'owner', bot: 'demo', token: 'fixture' }
   const link = new Link(r.state.credentials)
   const sent: string[] = []

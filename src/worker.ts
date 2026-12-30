@@ -132,7 +132,7 @@ export default async function activate(orca: OrcaWorkerApi) {
   const dir = await orca.settings.get('stateDir')
   const r = (runtime = new Runtime(typeof dir === 'string' && dir ? dir : defaultDir()))
   const cached = await orca.storage.get('locale')
-  r.hostLanguage = typeof cached === 'string' ? cached : process.env.LC_ALL || process.env.LANG || 'en'
+  r.hostLanguage = typeof cached === 'string' && cached.trim() ? cached : 'zh-CN'
   let status = ''
   r.change = () => {
     const key = r.mode + r.locale
@@ -152,7 +152,7 @@ export default async function activate(orca: OrcaWorkerApi) {
     orca.panels.post('changed')
   }
   r.notify = (body) => {
-    void orca.host.call('notifications.show', { title: 'WeChat Bridge', body }).catch(() => {})
+    void orca.host.call('notifications.show', { title: r.locale === 'zh' ? 'Orca 微信桥接' : 'WeChat Bridge', body }).catch(() => {})
   }
   await r.init()
   r.change()

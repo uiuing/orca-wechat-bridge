@@ -1,112 +1,129 @@
-# Orca WeChat Bridge
+简体中文 | [English](README.en.md)
 
-Use a personal WeChat account to talk to local Orca bots. Pair by QR, pick a conversation for each bot, and send text, voice transcripts, pictures, videos or files. Replies come back automatically. The bridge handles delivery and chat selection. Keep each bot’s persona and instructions in its own SOUL or skills.
+![Orca 微信桥接](assets/cover.png)
 
-This independent plugin connects directly to iLink and the WeChat CDN. Orca loads the TypeScript worker and HTML panel without a build or a runtime package install. The interface follows Orca’s theme and language. English and Simplified Chinese can also be selected manually.
+# Orca 微信桥接
 
-[简体中文](README.zh-CN.md) · [Design and verification](docs/verification.md) · [Agent skill](skills/orca-wechat-bridge/SKILL.md)
-
-<p>
-  <img width="340" src="docs/light.png" alt="Light panel in English with a sample bot, conversation and model controls">
-  <img width="340" src="docs/dark.png" alt="Dark panel in Chinese with a sample bot, conversation and model controls">
-</p>
-
-These earlier pairing screenshots use a demonstration QR and synthetic data. Home binding now lives under **Advanced**. Generate your own login code in the panel.
-
-## Get started
-
-1. Use Orca desktop 1.4.328 or later with its CLI on the worker’s PATH, an installed chat agent, and at least one local bot. Sign in to your agent in Orca. The optional notification CLI needs Node.js 22.18 or newer.
-2. From a reviewed checkout, run `orca plugin inspect . --json`, then `orca plugin dev load . --json`. Review the access and use the exact approval command Orca prints. Development mode runs future edits in this directory. For a local installation use `orca plugin install . --json` instead.
-3. Open **WeChat** in the sidebar. Pick a bot and press **New chat**, or choose an existing open chat and press **Bind**. Set the default bot. Home is hidden unless you turn on **Advanced → Allow binding Home chat**. Disabling that option removes existing Home bindings.
-4. Press **Connect**, scan with your own WeChat and confirm on your phone. Enter a verification code if requested. Send `/status` to check the binding.
-
-Keep Orca running. **Finish current & stop** stops receiving immediately and finishes all accepted messages, including any already queued. **Stop** cancels local waits and typing. A turn already accepted by Orca can still finish there. **Unlink** clears local pairing, bindings and preferences. Remove downloaded files separately. To remove the development plugin, run `orca plugin dev unload . --json`.
-
-## Commands
-
-| Message | Effect |
-| --- | --- |
-| `/bots` | List local bots, aliases, defaults and bindings. |
-| `/use Demo Bot` | Set a default. Names can contain spaces. |
-| `@Demo Bot hello` | Route one message to another bot. Aliases precede full names. Within each group the longest case-insensitive boundary match wins. |
-| `/status` | Show the current binding, model settings and context usage. |
-| `/new` · `/continue` | Bind a new side chat or confirm the existing binding. Old chats remain in Orca. |
-| `/agent` · `/model` · `/effort` · `/fast` | List current and available choices. Append one listed value to change it, e.g. `@Demo Bot /effort high`. |
-| `/compact` | Request native compaction in the bound idle chat, independent of automatic thresholds. |
-| `/help` | List commands. |
-
-Agent, model and effort update the bot’s **global Orca defaults**, including on the desktop. The bridge verifies each change through readback. Bots may also use those defaults for automations. A matching open chat can pick them up on the next turn. Start a new chat with `/new` after switching agents. Existing overrides may also require a new chat. Fast changes **only the bound chat** for the next turn. Availability depends on the selected agent, model and host. Fast may increase usage. The bridge never edits provider config files or global hooks.
-
-## Conversation behavior
-
-* A bot keeps the same chat until you change the binding. Use **New chat** or `/new` to start fresh, and `/continue` to confirm the current chat.
-* **Advanced → Auto-compact when idle** is **on by default**. When enabled, each successful WeChat exchange schedules a silent background check for that bot. The current context must exceed **250,000 tokens** and inactivity must exceed **60 minutes**. In the panel, 250 with the fixed **k** suffix means 250,000. Both limits are strict. A busy chat or temporary host error defers the check for five minutes. Compaction requires an idle chat with new activity since the last compaction. Unknown usage or a native compaction that already brought usage down to or below the limit skips the request. Automatic checks write only to panel activity. Only manual `/compact` sends a WeChat confirmation. Earlier history, cumulative billing and window size never stand in for current usage. Approximate input counts are marked ≈.
-* **Simplify Markdown** is **on by default**. It converts headings, emphasis and simple pipe tables to readable text while protecting links and fenced code. It affects only replies sent to WeChat. The bridge never adds style instructions to a bot’s input.
-* Upgrades preserve explicit compaction choices, including off. The worker ignores obsolete style, automatic chat replacement and global progress settings. Only explicit per-bot progress choices carry over.
-* The worker long-polls iLink for up to 35 seconds. A durable cursor and owner-only queue survive restarts. Ambiguous interrupted work is flagged and withheld from automatic resubmission. Different bots run independently. Turns for one bot stay ordered and read-only commands can run during a turn. The bridge waits up to two hours per submission in segments of at most five minutes. A timeout ends the local wait and leaves the Orca turn intact. Failed or unverifiable replies yield a notice. An idle bridge runs no CLI polling or terminal sessions. Opening or refreshing the panel requests current catalogs.
-
-## Consecutive messages
-
-The bridge groups consecutive messages to one bot in receive order. It waits for 500 ms of quiet after text or 800 ms after media alone, up to 2.5 seconds from the first message. A slash command or a change of destination ends the current group. Read commands and messages to another bot leave running turns open to later follow-ups. Write commands and unrecognized slash commands close follow-ups for their bot. Changing the default with `/use` closes them for the old and new defaults. **Finish current & stop** skips the delay. **Stop** keeps unclaimed messages for the next start.
-
-During a bridge turn, the worker collects follow-ups for 500 ms and tries `agent send --now` after saving attachments. A confirmed bridge follow-up shares one final reply using the latest valid reply context. When a WeChat message shares a turn with Orca agent mail or system events, the bridge verifies the message and its final reply. Later desktop input or an ambiguous shared reply prompts you to check Orca. A separate turn gets its own reply. If a later join cannot be attributed safely, the bridge withholds the affected reply and asks you to check Orca.
-
-A refused or unproven follow-up returns to the queue unless Orca already confirmed placement in a running turn. After that confirmation, conflicting receipts prompt a notice. Retrying an unproven send can repeat work.
-
-## Final replies
-
-By default, up to 320 Unicode code points of formatted text stay together. Longer replies use blank lines outside fenced code to form two balanced messages, or up to three above 750 points. Short trailing paragraphs stay with the preceding text. An optional standalone `[WECHAT_SPLIT]` line outside a fence requests a break even in short replies. Extra breaks beyond four groups fold into the last group.
-
-The first message goes out immediately. Later text groups have a brief pause, shorter for technical content and skipped for urgent messages and acknowledgments. A new message or **Finish current & stop** skips the wait and preserves delivery order.
-
-Place each `[WECHAT_FILE:absolute path]` line where its file belongs. A file between two pieces of text forces a break even in short replies. The bridge finishes progress delivery before sending the final parts in order and sends each path once per turn. WeChat’s 1,800-point limit can require additional messages. An indivisible link, command or code block longer than that travels as a UTF-8 text attachment.
-
-## Attachments and progress
-
-Incoming attachments are decrypted into the private `inbox` directory. The local agent receives their paths. Incoming voice uses the transcript supplied by WeChat. A file is limited to 32 MiB. Place outgoing deliverables under `~/Downloads/WeChat Outbox/`. Use a standalone line with `[WECHAT_FILE:absolute path]` in a bot’s final response. The bridge removes the marker, checks the path and uploads the file. The outbox is a **sharing boundary**. Keep it free of unrelated or confidential files.
-
-### Updates during a turn
-
-Progress is **off by default for every bot**. In **Bots and chats**, select a bot and turn on **Allow turn progress updates**. Give it the [skill](skills/orca-wechat-bridge/SKILL.md) and specify when updates are authorized. Choices in `progressUpdates.bots` are keyed by bot ID and survive manual chat changes. Turning off the last enabled bot closes the local listener.
-
-While listening, the worker adds a visible, random `WECHAT_PROGRESS` reference only to eligible turns with their own WeChat reply context. This is a routing hint. It grants no permission. Use only the current header and the original host session. The CLI requires a matching `ORCA_AGENT_SESSION_ID` or `ORCA_SESSION_ID`. Never supply an identity manually.
+用个人微信给电脑上的 Orca 机器人发消息。一个微信账号可以连接多个机器人，每个机器人都能沿用自己的对话。发一张截图，再补一句「帮我看这里」，机器人就能结合两条消息作答。插件直接连接 iLink 和微信 CDN，无需自建中转服务、构建项目或安装第三方运行时依赖。
 
 ```sh
-node bin/orca-wechat-bridge.mjs --progress '<ref>' --event step-1 --text '1/5 checked.'
+orca plugin install uiuing/orca-wechat-bridge
 ```
 
-Each event accepts short text (up to 600 Unicode code points), one outbox file, or text with a single image. Use a stable key of 1–64 ASCII letters, digits, dots, underscores or hyphens, starting with a letter or digit. The worker keeps up to 64 events per turn and 32 MiB of queued and active files. JSON status `accepted` or `duplicate` exits zero and only confirms local admission. Changing text, attachment name or file bytes under the same key returns `conflict`. A stale reference returns `closed`. Invalid input returns `rejected`. Never retry by changing keys or using the standalone command.
+也可以在 Orca 桌面端打开 **设置 → 插件 → 从 Git URL 安装**，填入 `https://github.com/uiuing/orca-wechat-bridge`。安装前核对发布者、仓库和权限。CLI 要求授权时，确认后执行它给出的完整授权命令。已有源码可在项目根目录运行 `orca plugin dev load . --json`。
 
-On POSIX the private state directory must be 0700 and the local `p.sock` is 0600. Use a short path (103 bytes maximum including the socket name). Windows and unsupported paths skip updates and retain final replies. Processes running as the same OS user share this trust boundary. The reference expires after at most two hours. Completion, cancellation, failure, drain, stop, expiry or binding changes discard pending updates. A send in flight gets up to 1.2 seconds to settle. The bridge cannot recall a request already accepted by WeChat or guarantee phone delivery order. Leave the final answer to the bridge and submit each attachment only once.
+## 第一次连接
 
-### Standalone delivery
+需要 Orca 桌面版 1.4.328 或更高版本、可用的 Orca CLI，以及至少一个已登录聊天引擎的本地机器人。接收消息时请保持 Orca 运行。
 
-For proactive messages to the paired owner, from this checkout run
+1. 在侧栏打开 **微信**，选择机器人。点击 **新建对话**，或选择已有对话后点击 **绑定所选**。首次绑定会设置默认机器人。
+2. 点击 **扫码连接**，用自己的微信扫码并确认。若微信显示配对码，在面板输入。
+3. 在微信发送 `/status` 检查绑定。发送 `@开发助手 看看这个报错` 可临时指定机器人，发送 `/use 开发助手` 可更改默认机器人。
+
+面板跟随 Orca 的主题和语言，也可以手动选择简体中文或英文。宿主未提供语言时默认简体中文。主聊天（Home）默认隐藏。开启 **高级设置 → 允许绑定主聊天** 后仍需手动选择并绑定，关闭该选项会解除已有主聊天绑定。
+
+| 绑定对话与模型 | 高级设置 |
+| --- | --- |
+| ![浅色面板，显示通用助理的对话、模型和上下文用量](assets/shot-1-panel-light.png) | ![深色面板，展开开发助手的闲置压缩与主聊天选项](assets/shot-2-panel-dark.png) |
+
+两张截图均来自实际面板，使用虚构机器人和演示数据。
+
+## 消息如何流转
+
+![个人微信通过本机桥接进程与多个 Orca 机器人双向通信](assets/architecture.png)
+
+- **各聊各的。** 同一机器人按接收顺序处理，不同机器人可以并行工作。每个机器人独立绑定对话，切换默认机器人不会清空上下文。
+- **连续发，合起来读。** 文字消息会等待 500 毫秒，单独的图片、视频、文件或语音等待 800 毫秒。新消息会重新计时，单批最多等 2.5 秒。指令和切换机器人会分隔批次。
+- **处理中也能补充。** 机器人工作时，插件会尝试通过 `agent send --now` 插话。确认并入后统一回复，另开一轮则分别回复。若 Orca 内部邮件或系统事件同时到达，插件核对微信原文、已并入的插话与最终答复，避免把中途短句当作终答。无法确认归属时会暂扣答复。
+- **长短有别。** 整理后的文字不超过 320 个 Unicode 码点时默认只发一条。有合适的段落时，长回复分两条，超过 750 个码点最多自然分三条。首条立即发出，后续略作停顿，技术内容停顿更短，紧急消息和确认回复跳过等待。新消息会打断停顿，剩余内容仍按序发送。
+- **进度按轮去重。** 机器人可以通过本机 IPC 主动汇报进展。按机器人单独开启，默认关闭。同一轮重复提交相同事件只受理一次。
+- **空闲时压缩。** 默认开启。只有对话空闲、距上次压缩有新活动、活跃上下文超过 250,000 tokens 且闲置超过 60 分钟时才尝试原生压缩。用量未知或已降至阈值以下时跳过。面板中的 k 表示一千，≈ 表示估算值。
+
+**整理 Markdown 排版** 默认开启。插件发送前会简化标题、加粗和简单表格，保留链接与围栏代码。机器人可在代码块外单独写一行 `[WECHAT_SPLIT]` 指定分条位置，短回复也生效，最多分四组。微信单条上限为 1,800 个码点，超长文字可能继续分条，无法拆分的超长链接、命令或代码块会作为 UTF-8 文本附件发送。
+
+## 微信指令
+
+| 输入 | 用途 |
+| --- | --- |
+| `/help` | 查看指令列表 |
+| `/bots` | 查看机器人、别名、默认模型和绑定对话 |
+| `/use 通用助理` | 更改默认机器人，名称可含空格 |
+| `@调研助手 消息` | 仅本条指定机器人，可使用快捷别名 |
+| `/status` | 查看当前机器人、绑定对话、模型设置和上下文用量 |
+| `/new` | 新建并绑定子对话，旧对话保留在 Orca |
+| `/continue` | 确认当前绑定，继续原对话 |
+| `/agent` | 查看或修改聊天引擎 |
+| `/model` | 查看或修改模型 |
+| `/effort` | 查看或修改推理强度 |
+| `/fast` | 查看或切换当前绑定对话的 Fast 模式 |
+| `/compact` | 手动压缩空闲且支持压缩的对话，无需达到自动阈值 |
+
+模型相关指令不带参数时列出选项，在后面加一个列出的值即可修改，例如 `@开发助手 /effort high`。别名优先于全名，同组内优先匹配最长的完整名称，忽略大小写。可在 **快捷别名** 中按 `开发 = 开发助手` 的格式逐行填写。
+
+**Agent、模型和推理强度会修改机器人的 Orca 全局默认值**，也可能影响桌面端和自动任务。切换 Agent 后请发送 `/new`，已有独立设置的对话也可能需要换新。Fast 仅影响绑定对话，从下一轮生效，支持情况取决于宿主和模型，可能增加用量。
+
+## 附件与主动发送
+
+微信语音使用微信提供的转写。图片、视频和文件下载到私有目录中的 `inbox/`，机器人收到文件路径。单个文件上限为 32 MiB。
+
+**发件箱是文件共享边界。** 只把准备分享的非空文件放进 `~/Downloads/WeChat Outbox/`。机器人可在终答中单独写一行 `[WECHAT_FILE:文件绝对路径]`。插件按标记位置依次发送文字和附件，同一路径每轮只发一次。隐藏文件、符号链接、硬链接和不安全路径会被拒绝。
+
+### 本轮进度
+
+选择机器人，开启 **允许中途进度推送**，配置[插件技能](skills/orca-wechat-bridge/SKILL.md)，明确允许汇报进度的场景。插件只向具备有效回复上下文的轮次提供 `WECHAT_PROGRESS` 引用。引用只用于定位通道，不能代替授权。仅使用本轮首行的引用和宿主提供的原会话身份。
 
 ```sh
-node bin/orca-wechat-bridge.mjs --text 'The export is ready.'
+node bin/orca-wechat-bridge.mjs --progress '<ref>' --event step-1 --text '已核对第一份文件。'
+```
+
+每个事件可发送不超过 600 个码点的文字、一个文件或文字加一张图片。每轮最多 64 个事件。相同事件键下更改正文、文件名或内容会被拒绝。`accepted` 和 `duplicate` 仅表示本机受理，不保证手机收到。出现冲突或超时请勿换键重发。Windows 和不支持本机套接字的路径会跳过进度，仍可接收终答。
+
+### 独立发送
+
+以下命令和进度命令需要 Node.js 22.18 或更高版本。在项目根目录执行，只会发送给已配对的账号。暂停接收时也可发送，仍受微信回复窗口和配额限制。
+
+```sh
+node bin/orca-wechat-bridge.mjs --text '报告已生成。'
 node bin/orca-wechat-bridge.mjs --file "$HOME/Downloads/WeChat Outbox/report.pdf"
 ```
 
-The CLI shares the worker’s protocol, safety checks and most recent WeChat context. A valid pairing and a usable WeChat reply window are required. Delivery remains subject to WeChat limits. The CLI can send even when receiving is paused. Avoid concurrent bridge instances for one account.
+## 权限与隐私
 
-## Trust and data
+| Orca 权限 | 用途 |
+| --- | --- |
+| `storage:own` | 缓存宿主语言 |
+| `settings:own` | 读取私有状态目录设置 |
+| `notifications:show` | 登录过期时发送桌面通知 |
 
-This is a **trusted worker** with the local OS user’s Node.js privileges. Its three Orca capabilities store the locale, read the private directory setting and show expiry notifications. The local CLI and a restricted set of local desktop RPCs handle bot and session operations. The latter use the profile supplied by Orca and can change across releases. Failures do not trigger a terminal fallback.
+插件采用 `trusted-worker`，进程拥有当前系统用户的 Node.js 权限。上表列出向 Orca 申请的三项能力，进程仍可访问本地文件和网络。只接收配对者的私聊，扫码前请核对机器人的操作权限。消息会经过微信服务，并交给所选引擎的模型服务商。
 
-Only the paired WeChat user’s direct messages are accepted. That person can invoke whatever the chosen agent is allowed to do. Review the bot’s own permissions before pairing. Login redirects accept only HTTPS subdomains of `weixin.qq.com` and carry no bearer token. Authenticated requests use `ilinkai.weixin.qq.com` and encrypted media use `novac2c.cdn.weixin.qq.com/c2c`. AES-128-ECB is the iLink media format. Your configured agent provider still receives the bridged content.
+- 默认状态目录为 `~/.orca-wechat-bridge/`。在 POSIX 系统中，目录权限为 `0700`，`state.json` 为 `0600`。该文件以明文保存凭据、队列、引用缓存、设置和近期活动，请保护目录及备份。Windows 请限制目录访问权限，并确保可执行原生 `orca.exe`。
+- 自定义 `stateDir` 需填写独立的绝对路径并重启，命令行工具也要传入相同的 `--state-dir`。不要让多个实例同时接收同一账号的消息。
+- **完成当前回复后停止** 会停止接收，按序处理完已接收的消息。**停止** 取消本地等待和输入状态，Orca 已接收的任务可能继续。**解绑微信** 清除本地配对、绑定和设置，已下载的文件需另行管理。
 
-Local state defaults to `~/.orca-wechat-bridge/` (0700 on POSIX). The atomic `state.json` (0600) contains plaintext credentials, cursor, queued messages, recent quote text, bot choices, settings and recent activity. Downloaded files are retained for the owner to manage. Protect the directory and backups. Use a private absolute `stateDir` in plugin settings and restart the worker to change locations. Pass the same path with `--state-dir` to the optional CLI. Windows users should restrict directory ACLs to their account and expose a native `orca.exe` on the worker’s PATH. The worker does not run `.cmd` or `.bat` wrappers. Existing saved preferences survive upgrades. Missing settings take their current defaults.
+## 开发与验证
 
-## Development
+| 目录 | 职责 |
+| --- | --- |
+| [src/bridge](src/bridge) | 机器人路由、排队、插话、进度、回复分条与状态管理 |
+| [src/orca](src/orca) | 本地 CLI、会话 RPC、回执与回复归属校验 |
+| [src/ilink](src/ilink) | 微信登录、收发、媒体与文本传输 |
+| [panel](panel) | 跟随主题和语言的 HTML 面板 |
+| [bin](bin) | 进度与独立发送命令行工具 |
 
 ```sh
-orca plugin types . --json
-orca plugin validate . --json
-orca plugin test . --json
-orca plugin check . --json
+orca plugin validate .
+orca plugin inspect . --json
+orca plugin check .
+orca plugin test .
+orca plugin types .
+tools=$(mktemp -d)
+npm install --prefix "$tools" --no-save --no-package-lock --ignore-scripts typescript@5 @types/node@22
+"$tools/node_modules/.bin/tsc" -p . --strict --noEmit --typeRoots "$PWD/.orca/types,$tools/node_modules/@types"
+rm -r "$tools/node_modules"
+rmdir "$tools"
 ```
 
-The tests use fixtures and private temporary directories. To type-check, install TypeScript and Node types locally for development and run `npx tsc -p .`. See [the validation notes](docs/verification.md) for platform coverage and limitations.
+开发模式会加载后续源码变更。结束开发时运行 `orca plugin dev unload . --json`。平台覆盖、测试范围与限制见[验证记录](docs/verification.md)。
 
-[MIT](LICENSE) © uiuing
+[MIT](LICENSE) © 2026 uiuing

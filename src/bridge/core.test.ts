@@ -182,6 +182,15 @@ test('outbox rejects traversal, dotfiles, private state, symlinks and hard links
       await assert.rejects(safeFile(path, state, out))
     }
   }))
+test('a fresh worker uses Chinese until Orca supplies a locale', () => {
+  const r = new Runtime('unused')
+  assert.equal(r.locale, 'zh')
+  r.hostLanguage = 'en-US'
+  assert.equal(r.locale, 'en')
+  r.hostLanguage = '  '
+  assert.equal(r.locale, 'zh')
+})
+
 test('panel binds only an explicit Home, clears it on revocation, never leaks credentials', () =>
   fixture(async (dir) => {
     const r = new Runtime(dir)

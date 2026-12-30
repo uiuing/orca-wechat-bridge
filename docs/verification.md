@@ -62,6 +62,10 @@ Tests exercise a real CLI process and local socket with simulated iLink delivery
 
 An isolated macOS desktop loaded the worker with no WeChat account. The 390 × 970 English and Chinese captures in both themes settled with no frame errors. Repeated language and update-setting changes kept the plugin at zero development changes and restarts, with zero terminals before and after the capture sequence. Windows skips the update channel. The normal reply and standalone delivery paths remain available.
 
+## Panel previews
+
+The [light](../assets/shot-1-panel-light.png) and [dark](../assets/shot-2-panel-dark.png) screenshots use the shipped HTML and panel script in an isolated headless Chrome profile. A local fixture supplies theme colors, fictitious bot names, chat bindings, usage and activity. No account or login code was used. The dark preview expands the advanced settings. Panel tests cover automatic language selection, the Simplified Chinese fallback and manual overrides.
+
 ## Earlier integration checks on macOS
 
 | Check | Observation |
@@ -71,7 +75,7 @@ An isolated macOS desktop loaded the worker with no WeChat account. The 390 × 9
 | Usage | Codex reported 14,710 active tokens and 18,954 after compaction. Antigravity supplied 15,467 estimated input tokens, then explicitly marked usage unknown after compaction. Claude was signed out. Its integration was checked in source and fixtures only. |
 | Settings | The synthetic bot changed agent and model and switched effort between low and high. Session Fast was changed to priority and reset to default with readback. The isolated account was signed out of Codex, so the Fast integration test used the installed host’s probed model catalog and the isolated chat’s real session RPC. The bot default stayed unchanged. |
 | Panel | HTML event tests cover the controls. A separate DOM harness drove the actual development worker through `plugin dev request`. A hidden desktop captured light and dark shots at 390 px. Both had `themeApplied=true`, settled and no frame errors. |
-| QR | Apple Vision recognized PNGs from all ten supported QR versions. It decoded an 89-character iLink login payload from each live panel shot. Live login images were discarded. [Light](light.png) and [dark](dark.png) use a harmless example payload and sample data. |
+| QR | Apple Vision recognized PNGs from all ten supported QR versions. It decoded an 89-character iLink login payload from each live panel shot. Live login images were discarded. |
 | Lifecycle | The measured plugin run had zero terminals before and after, `devChangeCount=0` and `restarts=0`. Development copies were unloaded after use. |
 | Protocol | The QR endpoint was exercised over HTTPS. Login confirmation, verification, expiry, media transfer, cursor replay, quoting, owner filtering and typing were tested with controlled fixtures. No personal account was paired or messaged. |
 

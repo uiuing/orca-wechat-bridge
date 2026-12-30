@@ -92,8 +92,8 @@ export function initial(): State {
     pending: []
   }
 }
-export function language(value: string) {
-  return /^zh/i.test(value.trim()) ? 'zh' : 'en'
+export function language(value = 'zh-CN') {
+  return /^zh/i.test(value.trim() || 'zh-CN') ? 'zh' : 'en'
 }
 const messages: Record<string, [string, string]> = {
   'native-cli-required': ['请使用原生 Orca 可执行文件。', 'Use the native Orca executable.'],

@@ -28,7 +28,7 @@ function parse() {
       report('rejected')
     } else {
       console.error(
-        language(process.env.LANG ?? 'en') === 'zh'
+        language(process.env.LANG) === 'zh'
           ? '参数有误，请用 --help 查看用法。'
           : 'Invalid arguments. See --help for usage.'
       )
@@ -77,13 +77,13 @@ async function standalone(values) {
     console.log('Outbox: ' + outbox())
     if (!values.help) process.exitCode = 2
   } else {
-    let lang = language(process.env.LANG ?? 'en')
+    let lang = language(process.env.LANG)
     try {
       const dir = await privateDir(values['state-dir'] || defaultDir())
       const state = await readJson(dir, 'state', null)
+      if (state?.config?.language === 'zh' || state?.config?.language === 'en') lang = state.config.language
       if (!state?.credentials?.token || !state.credentials.owner || state.expired)
         throw Error('登录已过期，请重新扫码')
-      if (state.config.language !== 'auto') lang = state.config.language
       const link = new Link(state.credentials)
       const signal = AbortSignal.timeout(180000)
       if (values.text) await link.text(values.text, signal)

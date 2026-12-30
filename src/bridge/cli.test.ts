@@ -93,6 +93,9 @@ test('standalone CLI delivers only to the paired owner and rejects unsafe files 
     state.expired = true
     await store(dir, 'state', state)
     await assert.rejects(run('--text', 'hello'), /Login expired/)
+    state.config.language = 'auto'
+    await store(dir, 'state', state)
+    await assert.rejects(run('--text', 'hello'), /登录已过期/)
   } finally {
     await rm(home, { recursive: true, force: true })
   }

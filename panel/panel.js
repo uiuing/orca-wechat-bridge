@@ -67,7 +67,7 @@ let view,
   version = 0
 const t = (zh, en) => (view?.locale === 'en' ? en : zh)
 const dirty = new Set()
-const hostLocale = () => orca.locale || navigator.language
+const hostLocale = () => orca.locale?.trim() || 'zh-CN'
 function translate() {
   document.documentElement.lang = t('zh-CN', 'en')
   for (const [node, zh] of nodes) node.data = t(zh, labels[zh])

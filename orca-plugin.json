@@ -2,12 +2,35 @@
   "manifestVersion": 2,
   "id": "wechat-bridge",
   "publisher": "uiuing",
-  "name": "WeChat Bridge",
+  "name": "Orca 微信桥接",
   "version": "0.1.0",
-  "description": "Bridge personal WeChat messages and attachments to local Orca bots over iLink. Pair by QR, choose chats and manage model settings without a terminal.",
-  "author": { "name": "uiuing" },
+  "description": "通过 iLink 将个人微信直连本机多个 Orca 机器人，无需构建或安装运行时依赖。支持独立绑定对话、运行中插话、收发附件和分条回复。",
+  "author": { "name": "uiuing", "url": "https://github.com/uiuing" },
   "repository": "https://github.com/uiuing/orca-wechat-bridge",
+  "homepage": "https://github.com/uiuing/orca-wechat-bridge",
   "license": "MIT",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "Orca 微信桥接：在个人微信里和本机 Orca 机器人对话"
+  },
+  "screenshots": [
+    {
+      "path": "assets/shot-1-panel-light.png",
+      "alt": "浅色微信面板显示已连接的机器人、绑定对话、当前模型和上下文用量",
+      "caption": "为每个机器人绑定对话，查看当前模型和上下文用量"
+    },
+    {
+      "path": "assets/shot-2-panel-dark.png",
+      "alt": "深色微信面板展开高级设置，显示闲置时间、上下文阈值和主聊天选项",
+      "caption": "按需调整闲置自动压缩和主聊天绑定"
+    },
+    {
+      "path": "assets/architecture-preview.png",
+      "alt": "个人微信经本机桥接进程与多个 Orca 机器人双向通信",
+      "caption": "直连 iLink，每个机器人独立处理消息"
+    }
+  ],
   "engines": {
     "orca": ">=1.4.328"
   },
@@ -18,7 +41,7 @@
     "panels": [
       {
         "id": "wechat",
-        "title": "WeChat",
+        "title": "微信",
         "icon": {
           "viewBox": "0 0 24 24",
           "path": "M12 3 C17 3 21 6 21 11 C21 16 17 19 12 19 L9 19 L4 22 L5 17 C3 15 2 13 2 11 C2 6 6 3 12 3 M8 11 L8 10 M15 11 L15 10"
@@ -31,7 +54,7 @@
     "settings": [
       {
         "key": "stateDir",
-        "title": "Private state directory (absolute path, restart to apply)",
+        "title": "私有状态目录（绝对路径，重启后生效）",
         "type": "string",
         "default": ""
       }
@@ -39,8 +62,8 @@
     "statusBarItems": [
       {
         "id": "connection",
-        "text": "WeChat",
-        "tooltip": "WeChat Bridge"
+        "text": "微信",
+        "tooltip": "Orca 微信桥接"
       }
     ]
   },

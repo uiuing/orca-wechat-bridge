@@ -117,6 +117,24 @@ async function mount(bots = [{ id: 'demo', name: 'Demo' }], setup?: (r: Runtime)
   await delay(0)
   return { nodes, html, r, calls, orca, labels, originals, buttons, changed, theme, doc, context }
 }
+test('missing host locale falls back to Simplified Chinese and honors manual overrides', async () => {
+  const { nodes, r, orca, theme, doc } = await mount()
+  const lang = () => (doc.documentElement as { lang: string }).lang
+  orca.locale = ''
+  await theme({})
+  assert.equal(r.hostLanguage, 'zh-CN')
+  assert.equal(lang(), 'zh-CN')
+  nodes.language.value = 'en'
+  await nodes.language.onchange()
+  assert.equal(nodes.status.textContent, 'Offline')
+  orca.locale = 'zh-CN'
+  await theme({})
+  assert.equal(lang(), 'en')
+  nodes.language.value = 'auto'
+  await nodes.language.onchange()
+  assert.equal(nodes.status.textContent, '未连接')
+  assert.equal(lang(), 'zh-CN')
+})
 test('panel follows host locale, translates all static labels and binds only on click', async () => {
   const { nodes, html, r, calls, orca, labels, originals, theme, context } = await mount()
   assert.match(html, /id="tokens"[^>]*value="250"[^>]*><b>k<\/b>/)
