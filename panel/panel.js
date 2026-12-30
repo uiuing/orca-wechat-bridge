@@ -3,7 +3,13 @@ const $ = (id) => document.getElementById(id)
 const labels = {
   微信: 'WeChat',
   '默认关闭，开启后仅在后台静默执行。': 'Off by default. Runs silently in the background when enabled.',
-  '默认关闭，消息原文直接发送。': 'Off by default. Messages are sent without a style prompt.',
+  本轮进度: 'Turn updates',
+  跟随默认: 'Use default',
+  开启: 'On',
+  关闭: 'Off',
+  默认允许本轮进度: 'Allow turn updates by default',
+  '可按机器人单独设置。仅限已授权的微信对话。': 'Override per bot. Only for authorized WeChat chats.',
+  '默认关闭，不添加风格提示。': 'Off by default. Messages are sent without a style prompt.',
   '跟随 Orca': 'Use Orca language',
   扫码连接: 'Connect',
   启动: 'Start',
@@ -127,6 +133,9 @@ function buttons() {
 function drawDetail() {
   const id = $('bot').value,
     b = view.bindings[id]
+  const overrides = view.config.progressUpdates.bots
+  $('botProgress').disabled = !id
+  $('botProgress').value = Object.hasOwn(overrides, id) ? (overrides[id] ? 'on' : 'off') : 'default'
   const main = bots.find((bot) => bot.id === view.config.defaultBot)
   $('defaultHint').textContent = t('默认 · ', 'Default · ') + (main?.name || t('尚未设置', 'None'))
   const options = (detail?.chats ?? []).filter((c) => !c.home || view.config.allowHome)
@@ -175,8 +184,10 @@ function drawDetail() {
   buttons()
 }
 function render(next, init = false) {
+  const localeChanged = view && view.locale !== next.locale
   view = next
   translate()
+  if (localeChanged) drawBots($('bot').value)
   const c = view.config,
     i = c.idleCompaction,
     r = c.rotation,
@@ -238,6 +249,7 @@ function render(next, init = false) {
     if (!dirty.has(key) && document.activeElement !== $(key)) $(key).value = val
   }
   $('daily').checked = r.daily
+  $('progress').checked = c.progressUpdates.enabled
   $('prompt').checked = c.wechatPrompt.enabled
   $('format').checked = c.formatOutboundMarkdown
   $('logs').replaceChildren(
@@ -271,9 +283,7 @@ async function inspect() {
     drawDetail()
   }
 }
-async function refresh() {
-  const chosen = $('bot').value
-  bots = await api('bots')
+function drawBots(chosen) {
   select(
     'bot',
     bots.length
@@ -282,6 +292,10 @@ async function refresh() {
     bots.some((b) => b.id === chosen) ? chosen : view.config.defaultBot || bots[0]?.id || '',
     !bots.length
   )
+}
+async function refresh() {
+  bots = await api('bots')
+  drawBots($('bot').value)
   await inspect()
 }
 async function save(patch) {
@@ -343,6 +357,23 @@ $('language').onchange = guard(async () => {
   await save({ language: $('language').value })
 })
 $('home').onchange = guard(() => save({ allowHome: $('home').checked }))
+for (const id of ['progress', 'botProgress']) {
+  $(id).onchange = guard(async () => {
+    const bot = $('bot').value
+    const { enabled, bots } = view.config.progressUpdates
+    const next = { enabled, bots: { ...bots } }
+    if (id === 'progress') next.enabled = $('progress').checked
+    else if (!bot) return
+    else if ($('botProgress').value === 'default') delete next.bots[bot]
+    else next.bots[bot] = $('botProgress').value === 'on'
+    try {
+      await save({ progressUpdates: next })
+    } finally {
+      $('progress').checked = view.config.progressUpdates.enabled
+      drawDetail()
+    }
+  })
+}
 $('prompt').onchange = guard(() =>
   save({ wechatPrompt: { ...view.config.wechatPrompt, enabled: $('prompt').checked } })
 )

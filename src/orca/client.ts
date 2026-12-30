@@ -76,6 +76,10 @@ export function choices(bot: Bot, c: Catalog, session?: SessionOptions) {
     }
   }
 }
+interface TurnObserver {
+  accepted(operationId: string): void
+  close(): Promise<void>
+}
 export class Orca {
   run: typeof command
   rpc: typeof local
@@ -197,7 +201,7 @@ export class Orca {
       )
     )
   }
-  async send(id: string, payload: string, s: AbortSignal) {
+  async send(id: string, payload: string, s: AbortSignal, observer?: TurnObserver) {
     const result = await this.run(
       ['agent', 'send', '--id', 'orca_session_id:' + id, '--text=' + payload],
       s
@@ -213,6 +217,13 @@ export class Orca {
       )
     )
       throw Error('send-refused')
+    if (observer) {
+      if (chat.sessionId !== id) {
+        void observer.close()
+        throw Error('send-refused')
+      }
+      observer.accepted(chat.operationId)
+    }
     // Cap both elapsed time and the number of timeout verdicts, even on a broken host.
     const deadline = AbortSignal.timeout(2 * 60 * 60 * 1000)
     const live = AbortSignal.any([s, deadline])
@@ -250,9 +261,11 @@ export class Orca {
     }
     return page
   }
-  async ask(id: string, text: string, s: AbortSignal) {
+  async ask(id: string, text: string, s: AbortSignal, observer?: TurnObserver) {
     const prior = await this.read(id, s)
-    const receipt = await this.send(id, text, s)
+    const receipt = await this.send(id, text, s, observer)
+    // Stop progress as soon as wait returns, before reading the final transcript.
+    void observer?.close()
     const [reply, page] = await Promise.all([
       this.read(id, s),
       this.replyHistory(receipt.sessionId, receipt.operationId, s)

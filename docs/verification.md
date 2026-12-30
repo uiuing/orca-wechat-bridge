@@ -37,6 +37,14 @@ The worker checks `conversationCommands` before submitting a bare `/compact`. Or
 * File and media tests cover empty optional fields, hidden ancestors, file safety checks and paragraph-aware splitting. A separate Node process runs the notification CLI with network requests intercepted locally.
 * The HTML tests exercise text labels, the two save buttons, invalid input rollback, background changes during editing, and manual language selection. A separate DOM harness connects the shipped panel script to the real isolated worker.
 
+## Turn updates
+
+The worker creates the optional POSIX listener only while receiving. It binds each random reference to the current pairing, claimed inbox job, bot, binding, session and original message context. A fallback context can still serve a normal reply. It cannot enable updates. The IPC client passes the host session identity. The owner-only socket protects against other OS users, while processes under the same account remain trusted.
+
+Tests exercise a real CLI process and local socket with simulated iLink delivery. They cover concurrent duplicate and conflict handling, file snapshots, changed bytes, receipt matching, typing refresh, early closure before transcript reads, bounded waits, cancellation during upload, and stale socket recovery. They also check that a failed or ambiguous event stays reserved. On a hard kill the next listener recovers the stale socket without restoring references. Worker admission and iLink acceptance cannot prove phone delivery or remote ordering.
+
+An isolated macOS desktop loaded the worker with no WeChat account. The 390 px English and Chinese captures in both themes settled with no frame errors. Repeated language and update-setting changes kept the plugin at zero development changes and restarts, with zero terminals before and after the capture sequence. Windows skips the update channel. The normal reply and standalone delivery paths remain available.
+
 ## Checks on macOS
 
 | Check | Observation |

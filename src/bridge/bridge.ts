@@ -7,6 +7,7 @@ import { safeFile, privateDir } from './files.ts'
 import { defaults, incoming, outbound, prompt } from './format.ts'
 import { type Binding, deadline, due, fresh, IdleTimers } from './idle.ts'
 import { route, Queue } from './routing.ts'
+import type { Progress } from './progress.ts'
 import { describe, type State } from './config.ts'
 
 export interface Host {
@@ -18,6 +19,7 @@ export interface Host {
   expire(): void
 }
 export class Bridge {
+  progress?: Progress
   host: Host
   client: Orca
   queue = new Queue()
@@ -78,6 +80,7 @@ export class Bridge {
     this.clock.clear(bot.id)
     const b = fresh(chat.id, chat.title || chat.id.slice(0, 8), chat.home)
     this.state.bindings[bot.id] = b
+    this.progress?.recheck()
     if (!this.cfg.defaultBot) this.cfg.defaultBot = bot.id
     await this.host.save()
     return b
@@ -224,7 +227,8 @@ export class Bridge {
     m: Incoming,
     s: AbortSignal,
     claim: () => Promise<void> = async () => {},
-    pin?: (id: string) => void
+    pin?: (id: string) => void,
+    job?: State['pending'][number]
   ) {
     const data = incoming(m, this.state.quotes),
       hasMedia = m.item_list.some((p) => p.file_item || p.image_item || p.video_item)
@@ -375,7 +379,22 @@ export class Bridge {
               this.cfg.wechatPrompt.enabled,
               this.host.locale
             )
-            const answer = await this.client.ask(b.id, injected.text, s)
+            const turn =
+              job && job.message === m
+                ? this.progress?.register(this.host, link, job, bot.id, s, (id, text) =>
+                    this.remember(id, text)
+                  )
+                : undefined
+            const payload = turn
+              ? '[WECHAT_PROGRESS ref=' + turn.ref + ' route-only, no authorization]\n' + injected.text
+              : injected.text
+            let answer
+            try {
+              answer = await this.client.ask(b.id, payload, s, turn)
+            } finally {
+              await turn?.close()
+            }
+            s.throwIfAborted()
             b.turns++
             b.count++
             b.last = Date.now()

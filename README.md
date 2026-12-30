@@ -48,6 +48,22 @@ The first three engine settings update **bot defaults** through `bot set` and ar
 
 Incoming attachments are decrypted into the private `inbox` directory. The local agent receives their paths. Incoming voice uses the transcript supplied by WeChat. A file is limited to 32 MiB. Place outgoing deliverables under `~/Downloads/WeChat Outbox/`. Use a standalone line with `[WECHAT_FILE:absolute path]` in a bot’s final response. The bridge removes the marker, checks the path and uploads the file. The outbox is a **sharing boundary**. Keep it free of unrelated or confidential files.
 
+### Updates during a turn
+
+Turn updates are **off by default**, independent of WeChat style. Choose **Turn updates → On** for a dedicated bot. **Use default** follows **Allow turn updates by default** (`progressUpdates.enabled`, initially false). Explicit choices in `progressUpdates.bots` are keyed by bot ID and apply across chat rotation. Give that bot the [skill](skills/orca-wechat-bridge/SKILL.md) and specify when the owner authorizes updates.
+
+While listening, the worker adds a visible, random `WECHAT_PROGRESS` reference only to eligible turns with their own WeChat reply context. This is a routing hint. It grants no permission. Use only the current header and the original host session. The CLI requires a matching `ORCA_AGENT_SESSION_ID` or `ORCA_SESSION_ID`. Never supply an identity manually.
+
+```sh
+node bin/orca-wechat-bridge.mjs --progress '<ref>' --event step-1 --text '1/5 checked.'
+```
+
+Each event accepts short text (up to 600 Unicode code points), one outbox file, or text with a single image. Use a stable key of 1–64 ASCII letters, digits, dots, underscores or hyphens, starting with a letter or digit. The worker keeps up to 64 events per turn and 32 MiB of queued and active files. JSON status `accepted` or `duplicate` exits zero and only confirms local admission. Reusing a key with different content returns `conflict`. A stale reference returns `closed`, invalid input returns `rejected`. Never retry by changing keys or using the standalone command.
+
+On POSIX the private state directory must be 0700 and the local `p.sock` is 0600. Use a short path (103 bytes maximum including the socket name). Windows and unsupported paths skip updates and retain final replies. Processes running as the same OS user share this trust boundary. The reference expires after at most two hours. Completion, cancellation, failure, drain, stop, expiry or binding changes discard pending updates. A send in flight gets up to 1.2 seconds to settle. The bridge cannot recall a request already accepted by WeChat or guarantee phone delivery order. Leave the final answer to the bridge and submit each attachment only once.
+
+### Standalone delivery
+
 For proactive messages to the paired owner, from this checkout run
 
 ```sh

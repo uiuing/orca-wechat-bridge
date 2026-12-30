@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { Runtime } from './bridge/runtime.ts'
 import { config } from './bridge/config.ts'
 
-async function mount() {
+async function mount(bots = [{ id: 'demo', name: 'Demo' }]) {
   const html = await readFile('panel/index.html', 'utf8')
   const body = html.split('<body>')[1].split('<script')[0]
   const script = await readFile('panel/panel.js', 'utf8')
@@ -96,7 +96,7 @@ async function mount() {
       request: async (_: string, data: Record<string, unknown>) => {
         calls.push(data)
         if (typeof data.locale === 'string') r.hostLanguage = data.locale
-        if (data.action === 'bots') return [{ id: 'demo', name: 'Demo' }]
+        if (data.action === 'bots') return bots
         if (data.action === 'inspect')
           return {
             chats: [{ id: 'a', title: 'A', home: false }],
@@ -122,6 +122,17 @@ test('panel follows host locale, translates all static labels and binds only on 
   assert.equal(nodes.status.textContent, '未连接')
   assert.equal(nodes.idle.checked, false)
   assert.equal(nodes.prompt.checked, false)
+  assert.equal(nodes.progress.checked, false)
+  assert.equal(nodes.botProgress.value, 'default')
+  nodes.progress.checked = true
+  await nodes.progress.onchange()
+  assert.equal(r.state.config.progressUpdates.enabled, true)
+  nodes.botProgress.value = 'off'
+  await nodes.botProgress.onchange()
+  assert.deepEqual(r.state.config.progressUpdates.bots, { demo: false })
+  nodes.botProgress.value = 'default'
+  await nodes.botProgress.onchange()
+  assert.deepEqual(r.state.config.progressUpdates.bots, {})
   assert.equal(nodes.format.checked, true)
   nodes.chat.value = 'a'
   await nodes.chat.onchange()
@@ -151,6 +162,14 @@ test('panel follows host locale, translates all static labels and binds only on 
   nodes.prompt.checked = true
   await nodes.prompt.onchange()
   assert.equal(r.state.config.wechatPrompt.enabled, true)
+})
+test('changing language updates the empty bot selector beside the progress controls', async () => {
+  const { nodes } = await mount([])
+  assert.equal(nodes.bot.options[0].text, '没有机器人')
+  assert.equal(nodes.botProgress.disabled, true)
+  nodes.language.value = 'en'
+  await nodes.language.onchange()
+  assert.equal(nodes.bot.options[0].text, 'No bots')
 })
 test('custom minutes survive changed events and invalid values revert to the saved numbers', async () => {
   const { r, nodes, changed, doc } = await mount()

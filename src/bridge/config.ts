@@ -5,6 +5,7 @@ export const configDefaults = {
   defaultBot: '',
   allowHome: false,
   botAliases: {} as Record<string, string>,
+  progressUpdates: { enabled: false, bots: {} as Record<string, boolean> },
   wechatPrompt: { enabled: false, template: '' },
   formatOutboundMarkdown: true,
   idleCompaction: idleDefaults,
@@ -37,7 +38,14 @@ export function config(input: Config): Config {
     entries.some(([a, b]) => !a || /[=\r\n@]/.test(a) || !b)
   )
     throw Error('invalid')
+  const progress = input.progressUpdates
+  const bots = progress.bots
+  if (!bots || typeof bots !== 'object' || Array.isArray(bots)) throw Error('invalid')
   return {
+    progressUpdates: {
+      enabled: bool(progress.enabled),
+      bots: Object.fromEntries(Object.entries(bots).map(([id, on]) => [id, bool(on)]))
+    },
     language: input.language,
     defaultBot: input.defaultBot,
     allowHome: bool(input.allowHome),
@@ -56,10 +64,15 @@ export function restoreConfig(saved: Partial<Config> = {}): Config {
   return config({
     ...configDefaults,
     ...saved,
+    progressUpdates: { ...configDefaults.progressUpdates, ...saved.progressUpdates },
     idleCompaction: { ...configDefaults.idleCompaction, ...saved.idleCompaction },
     rotation: { ...configDefaults.rotation, ...saved.rotation },
     wechatPrompt: { ...configDefaults.wechatPrompt, ...saved.wechatPrompt }
   })
+}
+export function progressEnabled(c: Config, botId: string) {
+  const { enabled, bots } = c.progressUpdates
+  return Object.hasOwn(bots, botId) ? bots[botId] : enabled
 }
 export interface State {
   config: Config
@@ -71,7 +84,13 @@ export interface State {
   seen: string[]
   quotes: Record<string, string>
   logs: { at: number; zh: string; en: string }[]
-  pending: { id: string; message: Incoming; started?: boolean; botId?: string }[]
+  pending: {
+    id: string
+    message: Incoming
+    originalContext?: boolean
+    started?: boolean
+    botId?: string
+  }[]
 }
 export function initial(): State {
   return {

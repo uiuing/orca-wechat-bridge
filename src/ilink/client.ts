@@ -254,6 +254,10 @@ export class Link {
       if (id) remember?.(String(id), chunk)
     }
   }
+  private refresh?: () => void
+  refreshTyping() {
+    this.refresh?.()
+  }
   private typingSession?: { count: number; stop: () => Promise<void> }
   typing(signal: AbortSignal, expired: () => void, context = this.credentials.context) {
     // iLink exposes one owner-level indicator. The last active turn cancels it.
@@ -289,7 +293,15 @@ export class Link {
       try {
         while (!live.aborted) {
           await send(1, live)
-          await delay(10000, undefined, { signal: live })
+          const wake = new AbortController()
+          this.refresh = () => wake.abort()
+          try {
+            await delay(10000, undefined, { signal: AbortSignal.any([live, wake.signal]) })
+          } catch (e) {
+            if (!wake.signal.aborted) throw e
+          } finally {
+            this.refresh = undefined
+          }
         }
       } finally {
         await send(2, AbortSignal.timeout(1400)).catch(() => {})

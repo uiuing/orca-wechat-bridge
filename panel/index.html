@@ -61,6 +61,7 @@ input:checked{background:#22a561}input:checked::before{transform:translateX(13px
  <label class="row">微信对话<select id="chat"><option>未绑定</option></select></label>
  <div class="buttons"><button class="main" id="bind">绑定所选</button><button id="create">新建对话</button><button class="link" id="unbind">解除绑定</button></div>
  <label class="row"><small>允许主动选择主聊天</small><input id="home" type="checkbox"></label>
+ <label class="row">本轮进度<select id="botProgress"><option value="default">跟随默认</option><option value="on">开启</option><option value="off">关闭</option></select></label>
  <p id="target"></p>
  <label class="row">Agent<select id="agent"></select></label>
  <label class="row">模型<select id="model"></select></label>
@@ -80,8 +81,12 @@ input:checked{background:#22a561}input:checked::before{transform:translateX(13px
  </div>
 </section>
 <section>
+ <label class="row"><h2>默认允许本轮进度</h2><input type="checkbox" id="progress"></label>
+ <small>可按机器人单独设置。仅限已授权的微信对话。</small>
+</section>
+<section>
  <label class="row"><h2>微信回复风格</h2><input type="checkbox" id="prompt"></label>
- <small id="promptOff">默认关闭，消息原文直接发送。</small>
+ <small id="promptOff">默认关闭，不添加风格提示。</small>
  <details style="border:0;padding:3px 0 10px"><summary style="font-size:12px;font-weight:400;color:var(--action)">编辑提示词</summary>
  <textarea id="template" rows="8" maxlength="3000" aria-label="微信提示词"></textarea>
  <div class="buttons"><button data-save="template">保存提示词</button><button class="link" id="reset">恢复默认</button></div></details>

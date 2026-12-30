@@ -25,7 +25,14 @@ async function dispatch(r: Runtime, input: Record<string, unknown>, s: AbortSign
   if (action === 'view') return r.snapshot()
   if (action === 'configure') {
     const patch = input.patch as Partial<Config>
-    const next = config({ ...state.config, ...patch })
+    const next = config({
+      ...state.config,
+      ...patch,
+      progressUpdates:
+        patch.progressUpdates === undefined
+          ? state.config.progressUpdates
+          : { ...state.config.progressUpdates, ...patch.progressUpdates }
+    })
     if (patch.wechatPrompt) for (const b of Object.values(state.bindings)) b.promptHash = ''
     if (!next.allowHome)
       for (const [key, b] of Object.entries(state.bindings))
@@ -35,6 +42,7 @@ async function dispatch(r: Runtime, input: Record<string, unknown>, s: AbortSign
         }
     if (patch.idleCompaction) for (const b of Object.values(state.bindings)) b.checked = false
     state.config = next
+    if (patch.progressUpdates || patch.allowHome !== undefined) await r.syncProgress()
     if (patch.idleCompaction) bridge.armAll()
     await r.save()
     return r.snapshot()
@@ -99,6 +107,7 @@ async function dispatch(r: Runtime, input: Record<string, unknown>, s: AbortSign
         case 'unbind':
           bridge.clock.clear(bot.id)
           delete state.bindings[bot.id]
+          bridge.progress?.recheck()
           break
         default:
           throw Error('invalid')
@@ -153,6 +162,7 @@ export default async function activate(orca: OrcaWorkerApi) {
   })
 }
 export async function deactivate() {
-  await runtime?.stop(false, true)
+  const r = runtime
+  if (r) await r.lifecycle.run('actions', () => r.stop(false, true))
   runtime = undefined
 }

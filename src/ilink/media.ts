@@ -39,6 +39,9 @@ export async function receive(part: Part, dir: string, signal: AbortSignal) {
   await writeFile(file, bytes, { mode: 0o600, flag: 'wx' })
   return file
 }
+export function isImage(file: string) {
+  return ['.jpg', '.jpeg', '.png', '.webp', '.gif'].includes(extname(file).toLowerCase())
+}
 export async function upload(
   link: Link,
   file: string,
@@ -46,10 +49,9 @@ export async function upload(
   signal: AbortSignal
 ): Promise<Part> {
   if (!bytes.length || bytes.length > LIMIT) throw Error('附件大小超限')
-  const ext = extname(file).toLowerCase()
-  const media_type = ['.jpg', '.jpeg', '.png', '.webp', '.gif'].includes(ext)
+  const media_type = isImage(file)
     ? 1
-    : ['.mp4', '.mov', '.m4v'].includes(ext)
+    : ['.mp4', '.mov', '.m4v'].includes(extname(file).toLowerCase())
       ? 2
       : 3
   const filekey = randomBytes(16).toString('hex'),
@@ -69,6 +71,7 @@ export async function upload(
     },
     signal
   )
+  signal.throwIfAborted()
   if (!ticket.upload_param && !ticket.upload_full_url) throw Error('缺少上传地址')
   const url = cdnUrl(
     ticket.upload_full_url ||

@@ -2,6 +2,8 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { createHash } from 'node:crypto'
 import { accepts, Expired, Link, login, type Incoming } from '../ilink/client.ts'
 import { qrPng } from '../ilink/qr.ts'
+import { Progress } from './progress.ts'
+import { listenProgress } from './progress-ipc.ts'
 import { Bridge } from './bridge.ts'
 import { type State, initial, describe, restoreConfig, language } from './config.ts'
 import { store, privateDir, readJson } from './files.ts'
@@ -21,6 +23,8 @@ export function enqueue(state: State, messages: Incoming[], cursor?: string) {
     if (message.context_token) c.context = message.context_token
     state.pending.push({
       id,
+      // A fallback context remains useful for normal replies, never for progress.
+      originalContext: typeof message.context_token === 'string' && !!message.context_token.trim(),
       message: { ...message, context_token: message.context_token || c.context }
     })
   }
@@ -136,6 +140,42 @@ export class Runtime {
         }
       })
   }
+  private closeProgress?: () => Promise<void>
+  private disableProgress() {
+    this.bridge.progress?.stop()
+    this.bridge.progress = undefined
+    const close = this.closeProgress
+    this.closeProgress = undefined
+    return close?.()
+  }
+  async syncProgress() {
+    this.bridge.progress?.recheck()
+    const { enabled, bots } = this.state.config.progressUpdates
+    const signal = this.receiver?.signal
+    if (!signal || signal.aborted || (!enabled && !Object.values(bots).some(Boolean)))
+      return this.disableProgress()
+    if (this.bridge.progress) return
+    const progress = new Progress()
+    const failed = () => {
+      progress.stop()
+      if (this.bridge.progress === progress) {
+        this.bridge.progress = undefined
+        this.closeProgress = undefined
+      }
+      this.log(
+        '本轮进度通道不可用，仍会发送最终回复。',
+        'Turn updates unavailable. Final replies remain enabled.'
+      )
+    }
+    try {
+      const close = await listenProgress(this.dir, (request) => progress.submit(request), failed)
+      if (signal.aborted) return close()
+      this.closeProgress = close
+      this.bridge.progress = progress
+    } catch {
+      failed()
+    }
+  }
   async start() {
     const c = this.state.credentials
     if (!c || this.state.expired || this.loop) throw Error('invalid')
@@ -146,13 +186,15 @@ export class Runtime {
     this.bridge.armAll()
     this.receiver = new AbortController()
     this.delivery = new AbortController()
+    await this.syncProgress()
     this.loop = this.consume(new Link(c), this.receiver.signal, this.delivery.signal)
       .catch((e) => {
         this.log(...describe(e))
         this.state.enabled = false
         this.bridge.clock.stop()
       })
-      .finally(() => {
+      .finally(async () => {
+        await this.disableProgress()
         if (this.mode !== 'expired') this.mode = this.state.credentials ? 'paused' : 'offline'
         this.loop = undefined
         this.change()
@@ -163,6 +205,7 @@ export class Runtime {
     this.state.expired = true
     this.state.enabled = false
     this.mode = 'expired'
+    void this.disableProgress()
     this.receiver?.abort()
     this.delivery?.abort()
     this.wake?.()
@@ -181,12 +224,14 @@ export class Runtime {
     this.receiver?.abort()
     this.wake?.()
     this.bridge.clock.stop()
+    const closing = this.disableProgress()
+    if (!drain) this.delivery?.abort()
+    await closing
     if (drain && this.loop) {
       this.mode = 'draining'
       await this.save()
       return
     }
-    this.delivery?.abort()
     await this.loop
     this.bridge.clock.stop()
     this.mode = this.state.expired ? 'expired' : this.state.credentials ? 'paused' : 'offline'
@@ -206,6 +251,7 @@ export class Runtime {
       await Promise.all([delivery, polling])
     } finally {
       this.receiver?.abort()
+      void this.disableProgress()
       this.delivery?.abort()
       this.wake?.()
       await Promise.allSettled([delivery, polling])
@@ -226,12 +272,19 @@ export class Runtime {
       this.log('中断的消息未重发，请在 Orca 核对。', 'Interrupted message withheld. Check Orca.')
     } else {
       try {
-        await this.bridge.handle(link, job.message, signal, claim, (botId) => {
-          // A later /use or alias edit must not redirect an earlier queued
-          // message after a restart. The next state write persists the pin.
-          if (job.botId && job.botId !== botId) throw Error('target-changed')
-          job.botId = botId
-        })
+        await this.bridge.handle(
+          link,
+          job.message,
+          signal,
+          claim,
+          (botId) => {
+            // A later /use or alias edit must not redirect an earlier queued
+            // message after a restart. The next state write persists the pin.
+            if (job.botId && job.botId !== botId) throw Error('target-changed')
+            job.botId = botId
+          },
+          job
+        )
       } catch (e) {
         if (e instanceof Expired) {
           this.expire()
