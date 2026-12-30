@@ -26,6 +26,14 @@ The host reports `done/own` or `done/shared` only after the receiving turn ends.
 
 Only the opening batch can register progress, using its last original job. A joined follow-up changes the final reply destination context without changing that registration. An unproven send can have taken effect before retry. A contradictory verdict after confirmed placement is withheld from retry to preserve order. The journal check and CLI send are separate operations, so another desktop turn can race them. A deadline, replaced chat or failed turn never authorizes extracting an unrelated reply.
 
+## Ordered final replies
+
+After Markdown formatting, the planner counts Unicode code points without control lines. Ordinary replies through 320 points stay together. The target is two groups through 750 points and three above that. Blank lines outside fenced blocks are candidates, with at least 60 points per automatic group. Standalone `[WECHAT_SPLIT]` lines outside fences take priority over automatic breaks. Empty sections disappear and sections beyond four fold into the last one. An interleaved attachment always forces a boundary so its position is preserved.
+
+The 1,800-point transport limit applies independently. Normal lines and fenced blocks stay together when they fit. Oversized prose splits at grapheme boundaries and protects URLs and inline code. An indivisible oversized unit becomes a UTF-8 document made directly from the answer in memory. The existing file-size limit applies. Every agent-supplied file path still goes through the outbox check.
+
+Tests hold text and file sends open to verify ordering, retain each delivered part’s quote ID and interrupt the second send with cancellation or expiry. The bridge awaits progress closure before the first final part. It skips a matching first acknowledgment already sent as progress and a file path already submitted to WeChat during this turn. A queued update discarded at close cannot suppress an attachment. These tests simulate iLink and cannot guarantee phone-side ordering or delivery after a network failure.
+
 ## Context and compaction
 
 The latest main turn from `agentSession.history` carries `page.latestTurn.turn.contextUsage.used`. A report supplies `usedTokens`. An estimate sums only the last request’s input, cache-read and cache-creation input. A percentage, window capacity, missing field or reset yields no usable count. The estimate follows Orca’s shared context accounting and is shown explicitly as approximate.

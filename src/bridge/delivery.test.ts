@@ -1327,3 +1327,138 @@ test('a read boundary survives a refused follow-up returning to the backlog', as
   lane.finish(tail)
   await Promise.all([first, second])
 })
+
+test('final delivery awaits each message and attachment before the next operation', () =>
+  fixture(async (r, link) => {
+    const home = process.env.HOME,
+      profile = process.env.USERPROFILE,
+      fetch = globalThis.fetch
+    const first = gate(),
+      uploaded = gate()
+    const order: string[] = []
+    let work: Promise<void> | undefined
+    try {
+      process.env.HOME = process.env.USERPROFILE = r.dir
+      r.dir = join(r.dir, 'state')
+      await mkdir(r.dir)
+      await mkdir(outbox(), { recursive: true })
+      const markers = []
+      for (const file of ['one.txt', 'two.txt', 'three.txt']) {
+        const path = join(outbox(), file)
+        await writeFile(path, 'demo')
+        markers.push('[WECHAT_FILE:' + path + ']')
+      }
+      const [a, b, c] = markers
+      const text = ['before', a, 'middle', '[WECHAT_SPLIT]', 'last', b, a, c].join('\n')
+      r.bridge.client.ask = async () => ({ text, page: undefined })
+      link.text = Link.prototype.text.bind(link)
+      link.post = async (endpoint) => {
+        assert.equal(endpoint, 'getuploadurl')
+        order.push('upload')
+        return { upload_param: 'ticket' }
+      }
+      globalThis.fetch = async () => new Response(null, { headers: { 'x-encrypted-param': 'test' } })
+      link.send = async (part, _s, context) => {
+        assert.equal(context, 'context test')
+        const value = part.text_item?.text ?? part.file_item!.file_name
+        order.push(value)
+        if (value === 'before') await first.promise
+        if (value === 'one.txt') await uploaded.promise
+        return String(order.length)
+      }
+      work = r.bridge.handle(link, message('test'), signal)
+      await until(() => order.length > 0)
+      assert.deepEqual(order, ['before'])
+      first.release()
+      await until(() => order.includes('one.txt'))
+      assert.deepEqual(order, ['before', 'upload', 'one.txt'])
+      uploaded.release()
+      await work
+      assert.deepEqual(order, [
+        'before',
+        'upload',
+        'one.txt',
+        'middle',
+        'last',
+        'upload',
+        'two.txt',
+        'upload',
+        'three.txt'
+      ])
+      assert.equal(r.state.quotes['4'], 'middle')
+      assert.equal(r.state.bindings.Alpha.turns, 1)
+    } finally {
+      first.release()
+      uploaded.release()
+      await work?.catch(() => {})
+      if (home === undefined) delete process.env.HOME
+      else process.env.HOME = home
+      if (profile === undefined) delete process.env.USERPROFILE
+      else process.env.USERPROFILE = profile
+      globalThis.fetch = fetch
+    }
+  }))
+
+for (const failure of ['stop', 'abort', 'expired'] as const)
+  test('an interrupted second final message preserves the entire batch: ' + failure, () =>
+    fixture(async (r, link, sent) => {
+      const answer = ['begin', 'middle', 'end'].join('\n[WECHAT_SPLIT]\n')
+      r.bridge.client.ask = async () => ({ text: answer, page: undefined })
+      link.text = async (text, s) => {
+        sent.push(text)
+        if (text !== 'middle') return
+        if (failure === 'expired') throw new Expired()
+        if (failure === 'abort') throw new DOMException('interrupted', 'AbortError')
+        await new Promise((_, reject) =>
+          s.addEventListener('abort', () => reject(s.reason), { once: true })
+        )
+      }
+      const push = await feed(r, link)
+      await push(message('first'), message('second'))
+      await until(() => sent.length === 2)
+      if (failure !== 'stop')
+        await until(() => r.mode === (failure === 'expired' ? 'expired' : 'paused'))
+      await r.stop()
+      assert.deepEqual(sent, ['begin', 'middle'])
+      assert.deepEqual(r.state.seen, [])
+      assert.deepEqual(
+        r.state.pending.map((job) => [job.id, job.started]),
+        [
+          ['first', true],
+          ['second', true]
+        ]
+      )
+    })
+  )
+
+test('an oversized code block travels once as a generated document with the original bytes', () =>
+  fixture(async (r, link, sent) => {
+    const fetch = globalThis.fetch
+    const code = '```ts\n' + '代码'.repeat(1000) + '\n```'
+    const text = ['intro', code, 'done'].join('\n[WECHAT_SPLIT]\n')
+    r.bridge.client.ask = async () => ({ text, page: undefined })
+    let key = Buffer.alloc(0)
+    link.post = async (_, data) => {
+      key = Buffer.from((data as { aeskey: string }).aeskey, 'hex')
+      return { upload_param: 'ticket' }
+    }
+    globalThis.fetch = async (_, init) => {
+      const decoded = crypt(Buffer.from(init!.body as Uint8Array), key, true)
+      assert.equal(decoded.toString(), code)
+      return new Response(null, { headers: { 'x-encrypted-param': 'test' } })
+    }
+    link.send = async (part, _, context) => {
+      sent.push(context + ' → ' + part.file_item!.file_name)
+      return undefined
+    }
+    try {
+      await r.bridge.handle(link, message('sample'), signal)
+      assert.deepEqual(sent, [
+        'context sample → intro',
+        'context sample → reply-1.txt',
+        'context sample → done'
+      ])
+    } finally {
+      globalThis.fetch = fetch
+    }
+  }))

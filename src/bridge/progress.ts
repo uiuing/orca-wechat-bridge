@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { basename } from 'node:path'
+import { basename, normalize } from 'node:path'
 import type { Host } from './bridge.ts'
 import { progressEnabled, type State } from './config.ts'
 import { safeFile } from './files.ts'
@@ -129,6 +129,10 @@ export class Progress {
     this.claimed.add(job)
     const ref = randomBytes(16).toString('hex')
     const events = new Map<string, Event>()
+    // Reserve the path just before sending, including an uncertain send.
+    // A queued event or an interrupted upload must not hide a final file.
+    const files = new Set<string>()
+    const texts = new Set<string>()
     const pending: Item[] = []
     let operationId: string | undefined
     let uploading = false
@@ -147,13 +151,15 @@ export class Progress {
             },
             context
           )
+          texts.add(text)
           if (active()) link.refreshTyping()
         }
-        if (file && bytes && active()) {
+        if (file && bytes && active() && !files.has(normalize(file))) {
           uploading = true
           const media = await upload(link, file, bytes, abort.signal)
           uploading = false
           if (!active()) return
+          files.add(normalize(file))
           await link.send(media, abort.signal, context)
           if (active()) link.refreshTyping()
         }
@@ -239,6 +245,8 @@ export class Progress {
     signal.addEventListener('abort', revoke, { once: true })
     return {
       ref,
+      files,
+      texts,
       accepted(id: string) {
         if (operationId || !id.trim() || !active()) return
         operationId = id

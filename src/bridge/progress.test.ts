@@ -685,7 +685,11 @@ if (process.platform !== 'win32') {
               entries: payload
                 ? [
                     { kind: 'message', role: 'user', text: payload },
-                    { kind: 'message', role: 'assistant', text: 'final' }
+                    {
+                      kind: 'message',
+                      role: 'assistant',
+                      text: 'ack\n[WECHAT_SPLIT]\nfinal\n[WECHAT_SPLIT]\nlast'
+                    }
                   ]
                 : []
             }
@@ -729,7 +733,14 @@ if (process.platform !== 'win32') {
         assert.deepEqual(sent, ['original-alpha/ack'])
         release.release()
         await until(() => !r.state.pending.length)
-        assert.deepEqual(sent, ['original-alpha/ack', 'original-alpha/working', 'original-alpha/final'])
+        assert.deepEqual(sent, [
+          'original-alpha/ack',
+          'original-alpha/working',
+          'original-alpha/final',
+          'original-alpha/last'
+        ])
+        assert.equal(r.state.quotes['3'], 'final')
+        assert.equal(r.state.quotes['4'], 'last')
         assert.equal(r.state.quotes['2'], 'working')
         assert.equal(refreshes, 1)
         assert.equal(stops, 1)
@@ -816,3 +827,37 @@ if (process.platform !== 'win32') {
       )
     }))
 }
+
+test('the final parts skip a delivered progress attachment without discarding new text', () =>
+  fixture(async (r, link, sent) => {
+    const fetch = globalThis.fetch
+    const p = (r.bridge.progress = new Progress())
+    const file = join(outbox(), 'same.txt')
+    await mkdir(outbox(), { recursive: true })
+    await writeFile(file, 'sample')
+    r.state.enabled = true
+    enqueue(r.state, [message('alpha')])
+    const job = r.state.pending[0]
+    job.started = true
+    job.botId = 'alpha'
+    link.post = async () => ({ upload_param: 'ticket' })
+    globalThis.fetch = async () => new Response(null, { headers: { 'x-encrypted-param': 'test' } })
+    link.send = async (part) => {
+      sent.push(part.file_item!.file_name)
+      return undefined
+    }
+    r.bridge.client.ask = async (sessionId, text, _s, observer) => {
+      const ref = text.split('ref=')[1].split(' ')[0]
+      observer!.accepted('op')
+      assert.equal(await p.submit({ ref, sessionId, file, event: 'file' }), 'accepted')
+      await until(() => sent.length === 1)
+      return { text: 'ready\n[WECHAT_FILE:' + file + ']\n[WECHAT_SPLIT]\nfinished', page: undefined }
+    }
+    try {
+      await r.bridge.handle(link, job.message, signal, undefined, undefined, job)
+      assert.deepEqual(sent, ['same.txt', 'original-alpha/ready', 'original-alpha/finished'])
+    } finally {
+      p.stop()
+      globalThis.fetch = fetch
+    }
+  }))

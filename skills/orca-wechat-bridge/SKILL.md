@@ -18,7 +18,9 @@ node bin/orca-wechat-bridge.mjs --progress '<ref>' --event step-1 --text='1/5 ch
 
 `accepted` means queued locally. `duplicate` means previously accepted. Neither confirms delivery. On `conflict`, `closed`, `rejected`, timeout or an unknown result, skip the update. Never change keys to retry or fall back to standalone delivery. Keep private text, drafts, reasoning, references and tool output out of updates.
 
-Return the final answer normally in the original chat. The bridge sends it once. Never send it through the CLI or repeat an attachment already submitted. For a requested final attachment, put `[WECHAT_FILE:absolute path]` on its own line in the final answer.
+Return the final answer normally in the original chat. The bridge sends it once. Never send it through the CLI or repeat an attachment already submitted. For a requested final attachment, put `[WECHAT_FILE:absolute path]` on its own line where the file should appear. The bridge sends the preceding text first, then the file, then any following text.
+
+Use blank lines between natural paragraphs. The bridge keeps short replies together and groups longer text into two or three messages when possible. Use a standalone `[WECHAT_SPLIT]` line only for an intentional break, up to four text groups. Both markers are literal inside fenced code. Keep commands on their own lines or in code. The bridge closes progress before sending the final reply. Avoid repeating an acknowledgment already sent in progress.
 
 ## Standalone delivery
 

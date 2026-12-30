@@ -313,6 +313,9 @@ export class Runtime {
           return
         }
         if (signal.aborted) return
+        // A transport can abort independently of the worker. Pause the
+        // consumer with the uncertain claims intact rather than retrying.
+        if (e instanceof Error && e.name === 'AbortError') throw e
         await claim()
         const pair = describe(e)
         this.log(...pair)

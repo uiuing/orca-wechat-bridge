@@ -87,7 +87,8 @@ async function reply(
   b: Binding,
   answer: Answer,
   batch: Member[],
-  s: AbortSignal
+  s: AbortSignal,
+  progress?: { files: ReadonlySet<string>; texts: ReadonlySet<string> }
 ) {
   s.throwIfAborted()
   if (bridge.state.bindings[bot.id] !== b || (b.home && !bridge.cfg.allowHome))
@@ -98,12 +99,23 @@ async function reply(
   delete b.retryAt
   b.usage = activeContext(answer.page)
   await bridge.host.save()
-  const result = outbound(answer.text, bridge.cfg.formatOutboundMarkdown)
+  const { parts } = outbound(answer.text, bridge.cfg.formatOutboundMarkdown, progress?.files)
   const ctx = context(batch)
-  if (result.text) await link.text(result.text, s, (id, t) => bridge.remember(id, t), ctx)
-  for (const file of result.files) {
-    const bytes = await safeFile(file, bridge.host.dir)
-    await link.send(await upload(link, file, bytes, s), s, ctx)
+  let document = 0
+  for (const [index, part] of parts.entries()) {
+    s.throwIfAborted()
+    if ('text' in part) {
+      if (!index && progress?.texts.has(part.text.trim())) continue
+      await link.text(part.text, s, (id, t) => bridge.remember(id, t), ctx)
+      continue
+    }
+    // An indivisible token over the wire limit comes only from this
+    // answer's text. Paths supplied by the agent always pass safeFile.
+    const file = 'file' in part ? part.file : 'reply-' + ++document + '.txt'
+    const bytes = 'file' in part ? await safeFile(file, bridge.host.dir) : Buffer.from(part.document)
+    const media = await upload(link, file, bytes, s)
+    s.throwIfAborted()
+    await link.send(media, s, ctx)
   }
   bridge.host.log(bot.name + ' · 已回复', bot.name + ' · Reply sent')
 }
@@ -280,7 +292,7 @@ export async function deliver(
     const original = [...batch, ...active.shared]
     if (answer) {
       try {
-        await reply(bridge, link, bot, b, answer, original, s)
+        await reply(bridge, link, bot, b, answer, original, s, turn)
       } catch (e) {
         checkInterruption(s, e)
         error = e

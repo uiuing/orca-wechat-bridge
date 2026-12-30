@@ -1,3 +1,5 @@
+import { chunks } from './text.ts'
+export { chunks } from './text.ts'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 
@@ -175,27 +177,6 @@ export function accepts(c: Credentials, m: Incoming) {
     (m.message_state === undefined || m.message_state === 2)
   )
 }
-export function* chunks(text: string) {
-  const chars = Array.from(text)
-  for (let start = 0; start < chars.length;) {
-    const limit = Math.min(start + 1800, chars.length)
-    let end = limit
-    if (limit < chars.length) {
-      let line = 0
-      for (let i = limit - 1; i >= start; i--) {
-        if (chars[i] !== '\n') continue
-        if (!line) line = i + 1
-        if (i > start && chars[i - 1] === '\n') {
-          line = i + 1
-          break
-        }
-      }
-      if (line) end = line
-    }
-    yield chars.slice(start, end).join('')
-    start = end
-  }
-}
 export class Link {
   credentials: Credentials
   constructor(c: Credentials) {
@@ -250,6 +231,7 @@ export class Link {
     context = this.credentials.context
   ) {
     for (const chunk of chunks(text)) {
+      signal.throwIfAborted()
       const id = await this.send({ type: 1, text_item: { text: chunk } }, signal, context)
       if (id) remember?.(String(id), chunk)
     }

@@ -1,3 +1,6 @@
+import { normalize } from 'node:path'
+import { plan, type Row } from './replies.ts'
+import { linesOf } from '../ilink/text.ts'
 import type { Incoming, Part } from '../ilink/client.ts'
 
 function protect(text: string, fn: (value: string) => string) {
@@ -27,23 +30,28 @@ function cells(row: string) {
     .split(/(?<!\\)\|/)
     .map((s) => plain(s.trim().replaceAll('\\|', '|')))
 }
-export function outbound(text: string, clean = true) {
-  const lines = text.split(/\r?\n/),
-    result: string[] = [],
-    files: string[] = []
-  let fence = ''
+export function outbound(text: string, clean = true, sent?: ReadonlySet<string>) {
+  const lines = linesOf(text.replaceAll('\r\n', '\n'))
+  const result: Row[] = []
+  const files = new Set(sent)
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i],
-      marker = line.match(/^\s*(`{3,}|~{3,})/)?.[1]
-    if (marker || fence) {
-      if (!fence) fence = marker!
-      else if (marker?.startsWith(fence) && line.trim() === marker) fence = ''
+    const { value: line, literal } = lines[i]
+    if (literal) {
       result.push(line)
+      continue
+    }
+    if (/^ {0,3}\[WECHAT_SPLIT\]\s*$/.test(line)) {
+      result.push({ split: true })
       continue
     }
     const file = line.match(/^\[WECHAT_FILE:([^\]\r\n]+)\]\s*$/)
     if (file) {
-      files.push(file[1].trim())
+      const path = file[1].trim()
+      const key = normalize(path)
+      if (!files.has(key)) {
+        files.add(key)
+        result.push({ file: path })
+      }
       continue
     }
     if (!clean || /^ {4}|^\t/.test(line)) {
@@ -51,26 +59,32 @@ export function outbound(text: string, clean = true) {
       continue
     }
     const head = cells(line),
-      sep = cells(lines[i + 1] ?? '')
+      sep = cells(lines[i + 1]?.value ?? '')
     if (
       head.length > 1 &&
       head.length === sep.length &&
       sep.every((c) => /^:?-{3,}:?$/.test(c)) &&
       !line.includes('`') &&
       i + 2 < lines.length &&
-      cells(lines[i + 2]).length === head.length &&
-      !lines[i + 2].includes('`')
+      cells(lines[i + 2].value).length === head.length &&
+      !lines[i + 2].literal &&
+      !lines[i + 2].value.includes('`')
     ) {
       i++
-      while (i + 1 < lines.length && lines[i + 1].includes('|')) {
-        const row = cells(lines[i + 1])
-        if (row.length !== head.length || lines[i + 1].includes('`')) break
+      while (i + 1 < lines.length && !lines[i + 1].literal && lines[i + 1].value.includes('|')) {
+        const row = cells(lines[i + 1].value)
+        if (row.length !== head.length || lines[i + 1].value.includes('`')) break
         i++
         result.push(...row.map((v, j) => head[j] + ' · ' + v), '')
       }
     } else result.push(plain(line))
   }
-  return { text: result.join('\n').trimEnd(), files: [...new Set(files)] }
+  const body = result
+    .filter((row) => typeof row === 'string')
+    .join('\n')
+    .trimEnd()
+  const parts = plan(result, body)
+  return { text: body, files: parts.flatMap((part) => ('file' in part ? [part.file] : [])), parts }
 }
 
 export function incoming(m: Incoming, cache: Record<string, string>) {

@@ -53,6 +53,12 @@ During a bridge turn, the worker collects follow-ups for 500 ms and tries `agent
 
 A refused or unproven follow-up returns to the queue unless Orca already confirmed placement in a running turn. After that confirmation, conflicting receipts prompt a notice. Retrying an unproven send can repeat work.
 
+## Final replies
+
+Up to 320 Unicode code points of formatted text stay together. Longer replies use blank lines outside fenced code to form two balanced messages, or up to three above 750 points. Short trailing paragraphs stay with the preceding text. An optional standalone `[WECHAT_SPLIT]` line outside a fence requests an explicit break, with up to four text groups. Extra breaks fold into the last group.
+
+Place each `[WECHAT_FILE:absolute path]` line where its file belongs. A file between two pieces of text forces a break even in short replies. The bridge finishes progress delivery before sending the final parts in order and sends each path once per turn. WeChat’s 1,800-point limit can require additional messages. An indivisible link, command or code block longer than that travels as a UTF-8 text attachment.
+
 ## Attachments and progress
 
 Incoming attachments are decrypted into the private `inbox` directory. The local agent receives their paths. Incoming voice uses the transcript supplied by WeChat. A file is limited to 32 MiB. Place outgoing deliverables under `~/Downloads/WeChat Outbox/`. Use a standalone line with `[WECHAT_FILE:absolute path]` in a bot’s final response. The bridge removes the marker, checks the path and uploads the file. The outbox is a **sharing boundary**. Keep it free of unrelated or confidential files.
