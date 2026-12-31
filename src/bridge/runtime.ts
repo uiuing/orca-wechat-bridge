@@ -4,6 +4,7 @@ import { accepts, Expired, Link, login, type Incoming } from '../ilink/client.ts
 import { qrPng } from '../ilink/qr.ts'
 import { Progress } from './progress.ts'
 import { listenProgress } from './progress-ipc.ts'
+import { listenQuotes } from './standalone-quotes.ts'
 import { Bridge } from './bridge.ts'
 import { type State, initial, describe, restoreConfig, language } from './config.ts'
 import { store, privateDir, readJson } from './files.ts'
@@ -199,6 +200,21 @@ export class Runtime {
     this.receiver = new AbortController()
     this.delivery = new AbortController()
     await this.syncProgress()
+    const { signal } = this.receiver
+    const state = this.state
+    const active = () =>
+      !signal.aborted && this.state === state && state.credentials === c && state.enabled && !state.expired
+    const quotes = await listenQuotes(this.dir, c, active).catch(() => undefined)
+    if (quotes) {
+      if (!active()) await quotes.stop()
+      else {
+        this.bridge.standaloneQuote = quotes.get
+        signal.addEventListener('abort', () => {
+          this.bridge.standaloneQuote = undefined
+          void quotes.stop()
+        }, { once: true })
+      }
+    }
     this.loop = this.consume(new Link(c), this.receiver.signal, this.delivery.signal)
       .catch((e) => {
         this.log(...describe(e))
@@ -206,6 +222,7 @@ export class Runtime {
         this.bridge.clock.stop()
       })
       .finally(async () => {
+        this.receiver?.abort()
         await this.disableProgress()
         if (this.mode !== 'expired') this.mode = this.state.credentials ? 'paused' : 'offline'
         this.loop = undefined

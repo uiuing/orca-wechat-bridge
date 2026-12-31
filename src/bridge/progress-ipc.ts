@@ -6,10 +6,11 @@ import { privateDir } from './files.ts'
 export type ProgressStatus = 'accepted' | 'duplicate' | 'conflict' | 'closed' | 'rejected'
 const limit = 16384
 
-async function endpoint(dir: string) {
+type SocketName = 'p.sock' | 'q.sock'
+async function endpoint(dir: string, name: SocketName) {
   if (process.platform === 'win32') throw Error('unsupported')
   const info = await lstat(dir)
-  const path = join(await privateDir(dir), 'p.sock')
+  const path = join(await privateDir(dir), name)
   // Some Node versions silently truncate long Unix socket addresses.
   if (Buffer.byteLength(path) > 103 || (info.mode & 0o777) !== 0o700) throw Error('unsafe-directory')
   return path
@@ -37,12 +38,21 @@ async function removeStale(path: string) {
   await unlink(path)
 }
 
-export async function listenProgress(
+export function listenProgress(
   dir: string,
   submit: (data: unknown, signal: AbortSignal) => Promise<ProgressStatus>,
   failed?: () => void
 ) {
-  const path = await endpoint(dir)
+  return listenLocal(dir, 'p.sock', submit, failed)
+}
+
+export async function listenLocal(
+  dir: string,
+  name: SocketName,
+  submit: (data: unknown, signal: AbortSignal) => Promise<string>,
+  failed?: () => void
+) {
+  const path = await endpoint(dir, name)
   await removeStale(path)
   const clients = new Set<Socket>()
   let ready = false
@@ -72,7 +82,7 @@ export async function listenProgress(
       if (Buffer.byteLength(raw) > limit) return socket.destroy()
       if (!raw.includes('\n')) return
       submitted = true
-      const respond = (status: ProgressStatus) => {
+      const respond = (status: string) => {
         if (!connection.signal.aborted) socket.end(JSON.stringify({ status }) + '\n')
       }
       try {
@@ -116,14 +126,21 @@ export async function listenProgress(
 }
 
 export async function postProgress(dir: string, request: object): Promise<ProgressStatus> {
+  const status = await postLocal(dir, 'p.sock', request)
+  return status === 'accepted' || status === 'duplicate' || status === 'conflict' || status === 'closed'
+    ? status
+    : 'rejected'
+}
+
+export async function postLocal(dir: string, name: SocketName, request: object): Promise<string> {
   if (process.platform === 'win32') return 'closed'
   try {
     const raw = JSON.stringify(request) + '\n'
     if (Buffer.byteLength(raw) > limit) return 'rejected'
-    const path = await endpoint(dir)
+    const path = await endpoint(dir, name)
     if (((await socketInfo(path)).mode & 0o777) !== 0o600) return 'rejected'
-    return await new Promise<ProgressStatus>((resolve) => {
-      const socket = createConnection({ path, signal: AbortSignal.timeout(3500) })
+    return await new Promise<string>((resolve) => {
+      const socket = createConnection({ path, signal: AbortSignal.timeout(name === 'q.sock' ? 500 : 3500) })
       socket.once('error', () => resolve('closed'))
       socket.once('close', () => resolve('closed'))
       socket.once('connect', () => socket.write(raw))
@@ -138,11 +155,7 @@ export async function postProgress(dir: string, request: object): Promise<Progre
         if (!reply.includes('\n')) return
         try {
           const { status } = JSON.parse(reply)
-          resolve(
-            ['accepted', 'duplicate', 'conflict', 'closed', 'rejected'].includes(status)
-              ? status
-              : 'rejected'
-          )
+          resolve(typeof status === 'string' ? status : 'rejected')
         } catch {
           resolve('rejected')
         } finally {

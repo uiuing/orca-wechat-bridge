@@ -3,7 +3,7 @@ import { activeContext } from '../orca/turn.ts'
 import { type Incoming, Link } from '../ilink/client.ts'
 import { Inbound, interrupted, type Job, type Input } from './inbound.ts'
 import { deliver } from './delivery.ts'
-import { incoming, quoteId } from './format.ts'
+import { incoming, quoteId, quoteLength, quoteLimit } from './format.ts'
 import { type Binding, deadline, due, fresh, IdleTimers } from './idle.ts'
 import { route, Queue } from './routing.ts'
 import type { Progress } from './progress.ts'
@@ -21,6 +21,7 @@ export interface Host {
 }
 export class Bridge {
   progress?: Progress
+  standaloneQuote?: (id: string) => string | undefined
   // In-memory only. A WeChat settings command does not advance the chat's turn.
   settingsRevision: Record<string, number> = {}
   host: Host
@@ -301,7 +302,7 @@ export class Bridge {
     commandPending?: (pending: boolean) => void
   ) {
     const at = Date.now()
-    const data = incoming(m, this.state.quotes, this.host.locale),
+    const data = incoming(m, this.state.quotes, this.host.locale, this.standaloneQuote),
       hasMedia = m.item_list.some(
         (p) => p.file_item || p.image_item || p.video_item || p.voice_item
       )
@@ -479,7 +480,7 @@ export class Bridge {
   }
   remember(id: string, text: string) {
     this.state.quotes = Object.fromEntries(
-      [...Object.entries(this.state.quotes), [id, text.slice(0, 4000)]].slice(-128)
+      [...Object.entries(this.state.quotes), [id, text.slice(0, quoteLength)]].slice(-quoteLimit)
     )
   }
 }

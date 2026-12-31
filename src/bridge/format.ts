@@ -87,17 +87,26 @@ export function outbound(text: string, clean = true, sent?: ReadonlySet<string>)
   return { text: body, files: parts.flatMap((part) => ('file' in part ? [part.file] : [])), parts }
 }
 
+export const quoteLimit = 128
+export const quoteLength = 4000
+
 export function quoteId(id: unknown) {
   // Pending messages saved before msg_id normalization can still have numeric item IDs.
   if (typeof id === 'number' && Number.isSafeInteger(id) && id >= 0) return String(id)
   return typeof id === 'string' ? id.trim() : ''
 }
 
-export function incoming(m: Incoming, cache: Record<string, string>, locale: 'zh' | 'en' = 'zh') {
+export function incoming(
+  m: Incoming,
+  cache: Record<string, string>,
+  locale: 'zh' | 'en' = 'zh',
+  standalone?: (id: string) => string | undefined
+) {
   const content = (value: unknown) => (typeof value === 'string' && value.trim() ? value : '')
   const cached = (value: unknown) => {
     const id = quoteId(value)
-    return id && Object.hasOwn(cache, id) ? content(cache[id]) : ''
+    if (!id) return ''
+    return (Object.hasOwn(cache, id) && content(cache[id])) || content(standalone?.(id))
   }
   const text = m.item_list
     .map((p) => p.text_item?.text || p.voice_item?.text)

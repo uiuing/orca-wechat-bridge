@@ -5,6 +5,7 @@ import { upload } from '../src/ilink/media.ts'
 import { defaultDir, privateDir, readJson, safeFile, outbox } from '../src/bridge/files.ts'
 import { describe, language } from '../src/bridge/config.ts'
 import { postProgress } from '../src/bridge/progress-ipc.ts'
+import { quoteSender } from '../src/bridge/standalone-quotes.ts'
 
 function report(status) {
   console.log(JSON.stringify({ status }))
@@ -85,8 +86,12 @@ async function standalone(values) {
       if (!state?.credentials?.token || !state.credentials.owner || state.expired)
         throw Error('登录已过期，请重新扫码')
       const link = new Link(state.credentials)
+      const remember = values.text ? await quoteSender(dir, state.credentials).catch(() => undefined) : undefined
       const signal = AbortSignal.timeout(180000)
-      if (values.text) await link.text(values.text, signal)
+      if (values.text) {
+        link.allowEmptyTextReceipt = true
+        await link.text(values.text, signal, (id, text) => remember?.(id, text).catch(() => {}))
+      }
       for (const path of values.file ?? []) {
         const bytes = await safeFile(path, dir)
         await link.send(await upload(link, path, bytes, signal), signal)

@@ -90,6 +90,8 @@ node bin/orca-wechat-bridge.mjs --text '报告已生成。'
 node bin/orca-wechat-bridge.mjs --file "$HOME/Downloads/WeChat Outbox/report.pdf"
 ```
 
+在支持本机套接字的 POSIX 系统上，桥接进程接收消息期间会通过私有的 `q.sock`（`0600`）登记独立发送的文字，供微信引用。每个有有效回执 ID 的文本块单独计数，仅在内存中保留最近 128 条，每条最多 4000 个 UTF-16 码元。停止接收、重启或重新配对后清空。缺少 ID 或通道不可用时仍可发送，引用可能无法还原。
+
 ## 权限与隐私
 
 | Orca 权限 | 用途 |

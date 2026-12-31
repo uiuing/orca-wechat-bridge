@@ -111,6 +111,8 @@ node bin/orca-wechat-bridge.mjs --file "$HOME/Downloads/WeChat Outbox/report.pdf
 
 The CLI shares the worker’s protocol, safety checks and most recent WeChat context. A valid pairing and a usable WeChat reply window are required. Delivery remains subject to WeChat limits. The CLI can send even when receiving is paused. Avoid concurrent bridge instances for one account.
 
+On supported POSIX systems, the receiving worker uses a private `q.sock` (0600) to cache standalone text for quotes. Each chunk with a valid receipt ID counts separately. The cache holds up to 128 entries of 4,000 UTF-16 code units each, in memory only. Stopping reception, restarting or pairing again clears it. A missing ID or unavailable socket can leave a quote unresolved without affecting delivery.
+
 ## Trust and data
 
 | Orca capability | Purpose |

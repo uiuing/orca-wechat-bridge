@@ -100,6 +100,7 @@ export async function bounded(response: Response, max: number) {
   }
   return Buffer.concat(parts)
 }
+class EmptyReceipt extends Error {}
 async function request(url: string, signal: AbortSignal, ms: number, init: RequestInit = {}) {
   const response = await fetch(url, {
     ...init,
@@ -108,7 +109,11 @@ async function request(url: string, signal: AbortSignal, ms: number, init: Reque
   })
   if (response.status === 401) throw new Expired()
   if (!response.ok) throw Error('iLink HTTP ' + response.status)
-  const body = parseWire((await bounded(response, 4 * 1024 * 1024)).toString())
+  const sending = url === API + '/ilink/bot/sendmessage'
+  if (sending && !response.body) throw new EmptyReceipt()
+  const raw = (await bounded(response, 4 * 1024 * 1024)).toString()
+  if (sending && (!raw.trim() || raw.trim() === 'null')) throw new EmptyReceipt()
+  const body = parseWire(raw)
   const codes = [Number(body.ret || 0), Number(body.errcode || 0)]
   if (codes.includes(-14) || codes.includes(401)) throw new Expired()
   if (codes.some((c) => c !== 0)) throw Error('iLink 错误 ' + codes.find(Boolean))
@@ -180,6 +185,7 @@ export function accepts(c: Credentials, m: Incoming) {
 }
 export class Link {
   credentials: Credentials
+  allowEmptyTextReceipt = false
   constructor(c: Credentials) {
     this.credentials = c
   }
@@ -228,13 +234,16 @@ export class Link {
   async text(
     text: string,
     signal: AbortSignal,
-    remember?: (id: string, text: string) => void,
+    remember?: (id: string, text: string) => void | Promise<unknown>,
     context = this.credentials.context
   ) {
     for (const chunk of chunks(text)) {
       signal.throwIfAborted()
-      const id = await this.send({ type: 1, text_item: { text: chunk } }, signal, context)
-      if (id) remember?.(String(id), chunk)
+      const id = await this.send({ type: 1, text_item: { text: chunk } }, signal, context).catch((error) => {
+        if (!this.allowEmptyTextReceipt || !(error instanceof EmptyReceipt)) throw error
+      })
+      // parseWire preserves integer IDs as strings. Never stringify malformed objects as keys.
+      if (typeof id === 'string' && id.trim()) await remember?.(id, chunk)
     }
   }
   private refresh?: () => void
