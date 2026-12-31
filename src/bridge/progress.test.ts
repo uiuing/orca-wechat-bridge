@@ -15,6 +15,7 @@ import { Orca } from '../orca/client.ts'
 import { progressEnabled, restoreConfig } from './config.ts'
 import { outbox } from './files.ts'
 import { fresh } from './idle.ts'
+import { incoming } from './format.ts'
 import { listenProgress, postProgress } from './progress-ipc.ts'
 import { Progress } from './progress.ts'
 import { enqueue, Runtime } from './runtime.ts'
@@ -742,6 +743,10 @@ if (process.platform !== 'win32') {
         assert.equal(r.state.quotes['3'], 'final')
         assert.equal(r.state.quotes['4'], 'last')
         assert.equal(r.state.quotes['2'], 'working')
+        const followUp = message('alpha')
+        followUp.item_list[0].ref_msg = { message_item: { type: 1, msg_id: '2' } }
+        followUp.item_list.push({ type: 1, ref_msg: { svr_id: '3' } })
+        assert.deepEqual(incoming(followUp, r.state.quotes).quotes, ['> working', '> final'])
         assert.equal(refreshes, 1)
         assert.equal(stops, 1)
         await r.stop()

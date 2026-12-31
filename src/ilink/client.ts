@@ -18,15 +18,17 @@ export interface Media {
 }
 export interface Part {
   type: number
+  msg_id?: string
   text_item?: { text: string }
   voice_item?: { text?: string }
   image_item?: { media: Media; aeskey?: string; mid_size?: number }
   file_item?: { media: Media; file_name: string; len?: string }
   video_item?: { media: Media; video_size?: number }
-  ref_msg?: { message_item?: Part; svr_id?: string; title?: string }
+  ref_msg?: { message_item?: Part; svr_id?: string; partial_text?: string; title?: string }
 }
 export interface Incoming {
   message_id?: string
+  seq?: string
   client_id?: string
   from_user_id: string
   to_user_id?: string
@@ -52,13 +54,12 @@ export class Expired extends Error {
   }
 }
 export function parseWire(raw: string) {
-  // Quote unquoted uint64 values before JSON.parse, including safe-size IDs.
+  // Match a numeric ID with its key, skipping complete strings (including escaped JSON).
+  const tokens = /("(?:message_id|msg_id|svr_id|seq)"\s*:\s*)?(-?\d+(?:\.\d+)?(?:[Ee][+-]?\d+)?)|"(?:[^"\\]|\\.)*"/g
   return JSON.parse(
-    raw.replace(/"(?:[^"\\]|\\.)*"|(-?\d+(?:\.\d+)?(?:[Ee][+-]?\d+)?)/g, (match, num, at) =>
-      num &&
-      /^-?\d+$/.test(num) &&
-      (num.length > 15 || /"(?:message_id|svr_id)"\s*:\s*$/.test(raw.slice(Math.max(0, at - 48), at)))
-        ? '"' + num + '"'
+    raw.replace(tokens, (match, key, num) =>
+      num && (key || num.length > 15) && /^-?\d+$/.test(num)
+        ? (key ?? '') + '"' + num + '"'
         : match
     )
   )

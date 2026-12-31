@@ -1,7 +1,7 @@
 import { normalize } from 'node:path'
 import { plan, type Row } from './replies.ts'
 import { linesOf } from '../ilink/text.ts'
-import type { Incoming, Part } from '../ilink/client.ts'
+import type { Incoming } from '../ilink/client.ts'
 
 function protect(text: string, fn: (value: string) => string) {
   return text
@@ -87,21 +87,36 @@ export function outbound(text: string, clean = true, sent?: ReadonlySet<string>)
   return { text: body, files: parts.flatMap((part) => ('file' in part ? [part.file] : [])), parts }
 }
 
-export function incoming(m: Incoming, cache: Record<string, string>) {
-  const content = (p?: Part) =>
-    p?.text_item?.text || p?.voice_item?.text || p?.file_item?.file_name || ''
+export function quoteId(id: unknown) {
+  // Pending messages saved before msg_id normalization can still have numeric item IDs.
+  if (typeof id === 'number' && Number.isSafeInteger(id) && id >= 0) return String(id)
+  return typeof id === 'string' ? id.trim() : ''
+}
+
+export function incoming(m: Incoming, cache: Record<string, string>, locale: 'zh' | 'en' = 'zh') {
+  const content = (value: unknown) => (typeof value === 'string' && value.trim() ? value : '')
+  const cached = (value: unknown) => {
+    const id = quoteId(value)
+    return id && Object.hasOwn(cache, id) ? content(cache[id]) : ''
+  }
   const text = m.item_list
     .map((p) => p.text_item?.text || p.voice_item?.text)
     .filter(Boolean)
     .join('\n')
   const quotes = m.item_list.flatMap((p) => {
     const r = p.ref_msg
-    if (!r) return []
+    if (!r || typeof r !== 'object' || Array.isArray(r) || !Object.keys(r).length) return []
+    const item = r.message_item
     const quote =
-      content(r.message_item) ||
-      (r.svr_id && Object.hasOwn(cache, r.svr_id) ? cache[r.svr_id] : '') ||
-      r.title
-    return quote ? ['> ' + quote.replaceAll('\n', '\n> ')] : []
+      content(r.partial_text) ||
+      content(item?.text_item?.text) ||
+      content(item?.voice_item?.text) ||
+      content(item?.file_item?.file_name) ||
+      cached(r.svr_id) ||
+      cached(item?.msg_id) ||
+      content(r.title) ||
+      (locale === 'zh' ? '[引用消息]' : '[Quoted message]')
+    return ['> ' + quote.replaceAll('\n', '\n> ')]
   })
   return { text, quotes }
 }

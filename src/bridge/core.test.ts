@@ -19,7 +19,7 @@ import { fresh, idleDefaults, deadline, due, IdleTimers } from './idle.ts'
 import { safeFile, privateDir, store } from './files.ts'
 import { incoming, outbound } from './format.ts'
 import { request } from '../worker.ts'
-import { Link, type Incoming } from '../ilink/client.ts'
+import { Link, type Incoming, type Part } from '../ilink/client.ts'
 const bots = ['Demo', 'Demo Bot'].map((name, i) => ({
   name,
   id: String(i + 1),
@@ -155,6 +155,48 @@ test('voice transcript and quote from uint64 cache', () => {
     { '18446744073709551615': 'old' }
   )
   assert.deepEqual(got, { text: 'hello', quotes: ['> old'] })
+})
+test('quoted selection, inline content, server ID, item ID and title resolve in order', () => {
+  const cache = { '21': 'server', '22': 'item', '23': '  ' }
+  const quote = (ref_msg: Part['ref_msg']) =>
+    incoming({ ...sample, item_list: [{ ...sample.item_list[0], ref_msg }] }, cache).quotes
+  const ids = { svr_id: '21', title: 'summary' }
+  const item = { type: 1, msg_id: '22', text_item: { text: 'whole message' } }
+  assert.deepEqual(quote({ partial_text: 'only' }), ['> only'])
+  assert.deepEqual(quote({ ...ids, message_item: item, partial_text: '  whole\nmessage ' }), [
+    '>   whole\n> message '
+  ])
+  assert.deepEqual(quote({ ...ids, message_item: item, partial_text: ' ' }), ['> whole message'])
+  const voice = { type: 3, voice_item: { text: 'heard' } }
+  const file = { type: 4, file_item: { media: {}, file_name: 'report.txt' } }
+  assert.deepEqual(quote({ ...ids, message_item: voice }), ['> heard'])
+  assert.deepEqual(quote({ ...ids, message_item: file }), ['> report.txt'])
+  const image = { type: 2, msg_id: '22', image_item: { media: {} } }
+  assert.deepEqual(quote({ ...ids, message_item: image }), ['> server'])
+  assert.deepEqual(quote({ ...ids, svr_id: '23', message_item: image }), ['> item'])
+  assert.deepEqual(quote({ ...ids, svr_id: 'missing', message_item: image }), ['> item'])
+  assert.deepEqual(quote({ title: 'title only' }), ['> title only'])
+  assert.deepEqual(quote({ message_item: { type: 5, video_item: { media: {} } }, title: 'clip' }), [
+    '> clip'
+  ])
+  const large = '  > first\n\n' + '🌊'.repeat(2100) + '  '
+  assert.deepEqual(quote({ message_item: { type: 1, text_item: { text: large } } }), [
+    '>   > first\n> \n> ' + '🌊'.repeat(2100) + '  '
+  ])
+})
+test('only nonempty reference objects can produce a missing-quote marker', () => {
+  const render = (ref_msg: unknown) =>
+    incoming({ ...sample, item_list: [{ ...sample.item_list[0], ref_msg } as Part] }, {})
+  for (const ref of [undefined, null, false, 1, 'text', [], ['junk'], {}])
+    assert.deepEqual(render(ref), { text: 'hello', quotes: [] })
+  for (const ref of [
+    { svr_id: 'toString' },
+    { title: ' ', partial_text: '', message_item: {} },
+    { title: 5, partial_text: [], message_item: { text_item: { text: {} } } },
+    { message_item: { type: 2, image_item: { media: {} } } },
+    { message_item: { type: 5, video_item: { media: {} } } }
+  ])
+    assert.deepEqual(render(ref), { text: 'hello', quotes: ['> [引用消息]'] })
 })
 test('outbox rejects traversal, dotfiles, private state, symlinks and hard links', () =>
   fixture(async (dir) => {

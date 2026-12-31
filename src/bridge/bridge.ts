@@ -3,7 +3,7 @@ import { activeContext } from '../orca/turn.ts'
 import { type Incoming, Link } from '../ilink/client.ts'
 import { Inbound, interrupted, type Job, type Input } from './inbound.ts'
 import { deliver } from './delivery.ts'
-import { incoming } from './format.ts'
+import { incoming, quoteId } from './format.ts'
 import { type Binding, deadline, due, fresh, IdleTimers } from './idle.ts'
 import { route, Queue } from './routing.ts'
 import type { Progress } from './progress.ts'
@@ -301,7 +301,7 @@ export class Bridge {
     commandPending?: (pending: boolean) => void
   ) {
     const at = Date.now()
-    const data = incoming(m, this.state.quotes),
+    const data = incoming(m, this.state.quotes, this.host.locale),
       hasMedia = m.item_list.some(
         (p) => p.file_item || p.image_item || p.video_item || p.voice_item
       )
@@ -311,7 +311,16 @@ export class Bridge {
       commandPending?.(false)
       return link.text(text, s, (id, t) => this.remember(id, t), m.context_token)
     }
-    if (m.message_id && data.text) this.remember(m.message_id, data.text)
+    if (data.text) {
+      const id = quoteId(m.message_id)
+      if (id) this.remember(id, data.text)
+      for (const part of m.item_list) {
+        const itemId = quoteId(part.msg_id)
+        if (!itemId) continue
+        if (itemId !== id) this.remember(itemId, data.text)
+        break
+      }
+    }
     const help =
       this.say('/bots · /use 机器人名称 · @机器人名称 消息', '/bots · /use <name> · @<name> <text>') +
       '\n/status · /new · /continue · /compact\n/agent · /model · /effort · /fast'

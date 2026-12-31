@@ -26,6 +26,24 @@ test('uint64 and quoted escapes survive, decimal values stay numeric', () => {
   assert.equal(o.text, '12345678901234567890')
   assert.equal(o.v, 1.5)
 })
+test('wire IDs keep adjacent uint64s distinct and leave quoted JSON and ordinary numbers alone', () => {
+  const text = '18446744073709551615 and "msg_id":12345678901234567890'
+  const wire = parseWire(
+    '{"seq":18446744073709551615,"message_id":18446744073709551614,"item_list":[' +
+      '{"msg_id":18446744073709551613,"ref_msg":{"svr_id":18446744073709551612,' +
+      '"message_item":{"msg_id":18446744073709551611}}},' +
+      '{"seq":7,"msg_id":' + ' '.repeat(50) + '8,"type":1,"text":' + JSON.stringify(text) + '}],' +
+      '"other_id":18446744073709551610,"v":1.25e2}'
+  )
+  assert.equal(wire.seq, '18446744073709551615')
+  assert.equal(wire.message_id, '18446744073709551614')
+  assert.equal(wire.item_list[0].msg_id, '18446744073709551613')
+  assert.equal(wire.item_list[0].ref_msg.svr_id, '18446744073709551612')
+  assert.equal(wire.item_list[0].ref_msg.message_item.msg_id, '18446744073709551611')
+  assert.deepEqual(wire.item_list[1], { seq: '7', msg_id: '8', type: 1, text })
+  assert.equal(wire.other_id, '18446744073709551610')
+  assert.equal(wire.v, 125)
+})
 test('strict HTTPS origin and CDN constraints', () => {
   assert.equal(loginOrigin('abc.weixin.qq.com'), 'https://abc.weixin.qq.com')
   for (const url of [

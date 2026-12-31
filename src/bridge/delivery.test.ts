@@ -12,7 +12,7 @@ import { pauseMs } from './replies.ts'
 import { crypt } from '../ilink/media.ts'
 import { Runtime, enqueue } from './runtime.ts'
 import { fresh, deadline } from './idle.ts'
-import { Expired, Link, type Incoming } from '../ilink/client.ts'
+import { Expired, Link, parseWire, type Incoming, type Part } from '../ilink/client.ts'
 import { request } from '../worker.ts'
 import { store, outbox } from './files.ts'
 import { Orca, type Bot } from '../orca/client.ts'
@@ -32,6 +32,11 @@ const message = (text: string): Incoming => ({
   context_token: 'context ' + text,
   item_list: [{ type: 1, text_item: { text } }]
 })
+function quoting(text: string, ref: Part['ref_msg']) {
+  const m = message(text)
+  m.item_list[0].ref_msg = ref
+  return m
+}
 function diagnostics(r: Runtime, reason: string) {
   const [zh, en] = describe(Error(reason))
   return r.state.logs.filter((row) => row.zh === zh && row.en === en).length
@@ -590,6 +595,127 @@ test('text bursts across polls keep each quote, claim all once and deduplicate o
     assert.deepEqual(disk.pending, [])
   }))
 
+test('each burst member resolves its own original by server or item ID, including item-only originals', () =>
+  fixture(async (r, link, sent) => {
+    const calls: string[] = []
+    r.bridge.client.ask = async (_, text) => {
+      calls.push(text)
+      return { text: 'answer', page: undefined }
+    }
+    const push = await feed(r, link)
+    const first = {
+      ...message('first'),
+      ...parseWire(
+        '{"message_id":18446744073709551615,"item_list":[' +
+          '{"type":1,"msg_id":" ","text_item":{"text":"first"}},' +
+          '{"type":1,"msg_id":18446744073709551614},{"type":1,"msg_id":34}]}'
+      )
+    }
+    const second = message('second')
+    delete second.message_id
+    second.item_list[0].msg_id = '18446744073709551613'
+    await push(first, second)
+    await until(() => !r.state.pending.length)
+    assert.deepEqual(r.state.quotes, {
+      '18446744073709551615': 'first',
+      '18446744073709551614': 'first',
+      '18446744073709551613': 'second'
+    })
+    await push(
+      quoting('one', { message_item: { type: 1, msg_id: '18446744073709551614' } }),
+      message('plain'),
+      quoting('two', { svr_id: '18446744073709551613' }),
+      quoting('three', { svr_id: '18446744073709551615' })
+    )
+    await until(() => !r.state.pending.length)
+    assert.deepEqual(calls, [
+      'first\nsecond',
+      '> first\none\nplain\n> second\ntwo\n> first\nthree'
+    ])
+    assert.deepEqual(sent, ['context second → answer', 'context three → answer'])
+  }))
+
+test('a media-only burst can quote a queued voice transcript with a legacy numeric item ID', () =>
+  fixture(async (r, link, sent) => {
+    const calls: string[] = []
+    r.bridge.client.ask = async (_, text) => {
+      calls.push(text)
+      return { text: 'answer', page: undefined }
+    }
+    const first = message('voice')
+    delete first.message_id
+    first.item_list = JSON.parse('[{"type":3,"msg_id":42,"voice_item":{"text":"heard"}}]')
+    const next = message('next')
+    next.item_list = [
+      { type: 3, voice_item: { text: 'follow' }, ref_msg: { message_item: { type: 3, msg_id: '42' } } }
+    ]
+    const push = await feed(r, link)
+    await push(first, next)
+    await until(() => !r.state.pending.length)
+    assert.deepEqual(calls, ['heard\n> heard\nfollow'])
+    assert.deepEqual(sent, ['context next → answer'])
+  }))
+
+test('quote cache keeps 128 entries of 4000 UTF-16 units and never sends a miss to WeChat', () =>
+  fixture(async (r, link, sent) => {
+    for (let i = 0; i < 128; i++) r.bridge.remember('old' + i, 'prior ' + i)
+    const long = '🌊'.repeat(2000) + 'tail'
+    const original = { ...message(long), message_id: 'same' }
+    original.item_list[0].msg_id = 'same'
+    const calls: string[] = []
+    r.bridge.client.ask = async (_, text) => {
+      calls.push(text)
+      throw Error('turn-failed')
+    }
+    const run = (m: Incoming) => assert.rejects(r.bridge.handle(link, m, signal), /turn-failed/)
+    await run(original)
+    assert.equal(Object.keys(r.state.quotes).length, 128)
+    assert.equal(r.state.quotes.same, long.slice(0, 4000))
+    assert.equal(r.state.quotes.old0, undefined)
+    assert.equal(r.state.quotes.old1, 'prior 1')
+    await run(quoting('again', { svr_id: 'same' }))
+    await run(quoting('lost', { svr_id: 'old0' }))
+    r.state.config.language = 'zh'
+    await run(quoting('lost too', { message_item: { type: 1, msg_id: 'old0' } }))
+    assert.deepEqual(calls, [
+      long,
+      '> ' + long.slice(0, 4000) + '\nagain',
+      '> [Quoted message]\nlost',
+      '> [引用消息]\nlost too'
+    ])
+    assert.equal(Object.keys(r.state.quotes).length, 128)
+    assert.deepEqual(sent, [])
+  }))
+
+test('a cached bot reply and quoted commands cannot route a message or change the default bot', () =>
+  fixture(async (r, link, sent) => {
+    const calls: string[][] = []
+    r.bridge.client.ask = async (bot, text) => {
+      calls.push([bot, text])
+      return { text: bot === 'Alpha' ? '/use Beta' : '@Alpha /help', page: undefined }
+    }
+    link.text = Link.prototype.text.bind(link)
+    link.send = async (part) => {
+      sent.push(part.text_item!.text)
+      return String(sent.length)
+    }
+    const run = (m: Incoming) => r.bridge.handle(link, m, signal)
+    await run(message('start'))
+    await run(quoting('@Beta next', { message_item: { type: 1, msg_id: '1' } }))
+    assert.equal(r.state.config.defaultBot, 'Alpha')
+    await run(quoting('/use Beta', { title: '/use Alpha' }))
+    const voice = message('voice')
+    voice.item_list = [{ type: 3, voice_item: { text: '/use Alpha' }, ref_msg: { svr_id: '2' } }]
+    await run(voice)
+    assert.equal(r.state.config.defaultBot, 'Beta')
+    assert.deepEqual(calls, [
+      ['Alpha', 'start'],
+      ['Beta', '> /use Beta\nnext'],
+      ['Beta', '> @Alpha /help\n/use Alpha']
+    ])
+    assert.deepEqual(sent, ['/use Beta', '@Alpha /help', 'Default bot · Beta', '@Alpha /help'])
+  }))
+
 test('image before text and late image after text preserve input and download order', () =>
   fixture(async (r, link, sent) => {
     const original = globalThis.fetch
@@ -774,12 +900,13 @@ for (const verdict of ['shared', 'own', 'refused', 'unproven', 'send-refused'] a
           await delay(1000)
           await push(image('late image'))
         } else await push(message('amend'))
-        await push(message('more'))
+        await push(verdict === 'shared' ? quoting('more', { svr_id: 'first' }) : message('more'))
         await until(() => calls.length === 2)
         assert.equal(calls[0].now, false)
         assert.equal(calls[1].now, true)
         assert.doesNotMatch(calls[1].text, /WECHAT_PROGRESS/)
-        assert.match(calls[1].text, /\nmore$/)
+        if (verdict === 'shared') assert.match(calls[1].text, /\n> first\nmore$/)
+        else assert.equal(calls[1].text, 'amend\nmore')
         if (verdict === 'refused' || verdict === 'unproven' || verdict === 'send-refused') {
           await until(() => !r.state.pending[1].started)
           await push(message('tail'))
@@ -1288,23 +1415,39 @@ test('partial media failures keep good inputs in order and log errors only in Or
       assert.notEqual(pair[1], describe(Error('unknown'))[1])
     }
     const prior = globalThis.fetch
-    const item = message('keep')
+    const item = quoting('keep', { message_item: image('nested').item_list[0], title: 'photo' })
+    const downloads: string[] = []
     item.item_list.push(
       ...image('good').item_list,
+      { type: 3, voice_item: { text: 'heard' } },
       { type: 2, image_item: { media: {} } },
+      ...image('broken').item_list,
+      {
+        type: 4,
+        file_item: { media: image('file').item_list[0].image_item!.media, file_name: 'a.txt' }
+      },
       ...message('tail').item_list
     )
-    globalThis.fetch = async () =>
-      new Response(new Uint8Array(crypt(Buffer.from('image'), Buffer.alloc(16))))
+    globalThis.fetch = async (url) => {
+      const name = new URL(String(url)).searchParams.get('encrypted_query_param')!
+      downloads.push(name)
+      if (name === 'broken') return new Response(null, { status: 503 })
+      return new Response(new Uint8Array(crypt(Buffer.from(name), Buffer.alloc(16))))
+    }
     try {
       r.bridge.client.ask = async (_, text) => {
-        const lines = text.split('\n')
-        assert.equal(lines[0], 'keep')
-        assert.equal(await readFile(lines[1].split(' · ')[1], 'utf8'), 'image')
-        assert.equal(lines[2], 'tail')
+        const lines = await Promise.all(
+          text.split('\n').map((line) => {
+            const file = line.split(' · ')[1]
+            return file ? readFile(file, 'utf8') : line
+          })
+        )
+        assert.deepEqual(lines, ['> photo', 'keep', 'good', 'heard', 'file', 'tail'])
         return { text: 'answer', page: undefined }
       }
       await r.bridge.handle(link, item, signal)
+      assert.deepEqual(downloads, ['good', 'broken', 'file'])
+      assert.equal(r.state.quotes.keep, 'keep\nheard\ntail')
       assert.deepEqual(sent, ['context keep → answer'])
       assert.equal(diagnostics(r, '缺少附件链接'), 1)
     } finally {

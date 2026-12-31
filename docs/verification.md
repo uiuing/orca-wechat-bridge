@@ -16,6 +16,12 @@ Upgrade fixtures load legacy settings and bindings, then save and reload them. O
 * A Fast write requires an idle chat and its current runtime fence. The bridge sends `agentSession.setOption` and verifies the model, tier choice and value through a fresh read. Codex uses the model’s Fast tier (observed `priority`, reset `default`). Its legacy `fastMode` can stay false while the tier changes. A provider explicitly advertising only a boolean uses `fastMode`.
 * The local RPC client follows the native socket transport on the host’s injected profile, with a bounded response and deadline. No profile discovery, remote runtime fallback, settings file edits, terminal operations or agent mail are used.
 
+## Inbound quotes
+
+The wire parser preserves integer `message_id`, `msg_id`, `svr_id` and `seq` values as strings. The bridge caches the original text or transcript under `message_id` and the first nonblank outer `msg_id` if it differs or the top-level ID is absent. Both keys count toward the same 128-entry limit. Each entry keeps the first 4,000 UTF-16 code units. Quoted content and attachment paths are excluded from these writes.
+
+For each nonempty `ref_msg` object, the selected `partial_text` takes precedence over inline text, transcript or filename. Next come cache lookups by `svr_id` and `message_item.msg_id`, then the title. A miss adds a localized marker only to the bot input. Empty objects, arrays and non-object references are ignored. Fixtures cover adjacent uint64 IDs, eviction, split and progress replies, grouped and running turns, routing, and mixed attachments. Only outer media are downloaded. These checks use simulated iLink traffic.
+
 ## Inbound grouping and steering
 
 The poller preserves accepted iLink order across polls. It cannot infer phone send order from opaque message IDs. Consecutive ordinary messages reserve a slot in the target bot’s FIFO. A group waits for 500 ms of quiet after text or 800 ms after media alone, capped at 2.5 seconds. Groups stop at 16 members or a 48 KiB input budget including quote expansion. A single larger message travels alone. Attachments retain their existing per-file limits. Commands and bot switches separate groups. Each bot keeps its own active queue. Reads and traffic for other bots cut the group without ending steering. Writes close the target queue and a default change closes both affected queues. Each group claims all original jobs together and retains their individual deduplication and quote keys.
