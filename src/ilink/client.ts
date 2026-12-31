@@ -206,7 +206,7 @@ export class Link {
       },
       body: JSON.stringify({
         ...data,
-        base_info: { channel_version: '2.4.10', bot_agent: 'orca-wechat-bridge/0.1.0' }
+        base_info: { channel_version: '2.4.10', bot_agent: 'orca-wechat-bridge/0.1.1' }
       })
     })
   }

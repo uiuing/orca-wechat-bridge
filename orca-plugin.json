@@ -3,7 +3,7 @@
   "id": "wechat-bridge",
   "publisher": "uiuing",
   "name": "Orca 微信桥接",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "通过 iLink 将个人微信直连本机多个 Orca 机器人，无需构建或安装运行时依赖。支持独立绑定对话、运行中插话和收发附件。普通回复默认不拆分，机器人可用 [WECHAT_SPLIT] 自主分条，条间停顿 0–2 秒，可随时打断。",
   "author": { "name": "uiuing", "url": "https://github.com/uiuing" },
   "repository": "https://github.com/uiuing/orca-wechat-bridge",
