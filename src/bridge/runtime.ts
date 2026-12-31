@@ -10,6 +10,7 @@ import { type State, initial, describe, restoreConfig, language } from './config
 import { store, privateDir, readJson } from './files.ts'
 import { Queue } from './routing.ts'
 import { History, stamp } from './history.ts'
+import type { Job } from './inbound.ts'
 
 export function enqueue(state: State, messages: Incoming[], cursor?: string) {
   const c = state.credentials
@@ -77,18 +78,30 @@ export class Runtime {
     }
     this.history.restore()
     this.mode = this.state.expired ? 'expired' : this.state.credentials ? 'paused' : 'offline'
-    if (this.state.enabled && this.state.credentials && !this.state.expired) await this.start()
+    if (this.state.enabled && this.state.credentials && !this.state.expired) await this.start(true)
   }
   log(zh: string, en: string) {
     this.state.logs.unshift({ at: Date.now(), zh, en })
     this.state.logs.length = Math.min(40, this.state.logs.length)
     this.change()
   }
-  save() {
+  save(claim?: Job[]) {
     return this.writes.run('state', async () => {
-      await store(this.dir, 'state', this.state)
+      // A concurrent save must never persist an uncommitted claim. Publish
+      // started in memory only after the atomic replacement succeeds.
+      const snapshot = claim
+        ? {
+            ...this.state,
+            pending: this.state.pending.map((j) => claim.includes(j) ? { ...j, started: true } : j)
+          }
+        : this.state
+      await store(this.dir, 'state', snapshot)
+      if (claim) for (const job of claim) job.started = true
       this.change()
     })
+  }
+  retryDelay(failures: number, signal: AbortSignal) {
+    return delay(Math.min(60000, 3000 * 2 ** Math.min(failures, 5)), undefined, { signal })
   }
   snapshot() {
     const { config, bindings, logs } = this.state
@@ -201,13 +214,20 @@ export class Runtime {
       failed()
     }
   }
-  async start() {
+  async start(restoring = false) {
     const c = this.state.credentials
     if (!c || this.state.expired || this.loop) throw Error('invalid')
     this.state.enabled = true
-    this.mode = 'online'
-    this.log('微信已启动', 'WeChat started')
-    await this.save()
+    try {
+      await this.save()
+    } catch (error) {
+      this.state.enabled = false
+      this.mode = 'paused'
+      this.log('接收启动失败，请检查存储后重新启动。', 'Could not start reception. Check storage and retry.')
+      // Keep the panel available when automatic startup cannot save.
+      if (restoring) return
+      throw error
+    }
     this.bridge.armAll()
     this.receiver = new AbortController()
     this.delivery = new AbortController()
@@ -240,6 +260,8 @@ export class Runtime {
         this.loop = undefined
         this.change()
       })
+    this.mode = 'online'
+    this.log('微信已启动', 'WeChat started')
   }
   expire() {
     if (this.state.expired) return
@@ -317,11 +339,24 @@ export class Runtime {
       signal.throwIfAborted()
       // Claim only after reaching the head of the target bot's queue. A stopped
       // worker can still resume messages that never began dispatch.
-      if (jobs.every((j) => j.started)) return
-      for (const j of jobs) j.started = true
+      const fresh = jobs.filter((j) => !j.started)
+      if (!fresh.length) return
+      let failures = 0
+      while (true) {
+        signal.throwIfAborted()
+        try {
+          await this.save(fresh)
+          break
+        } catch {
+          if (!failures) this.log('收件认领保存失败，正在重试。', 'Could not save inbox claim. Retrying.')
+          await this.retryDelay(failures++, signal)
+        }
+      }
+      if (signal.aborted) {
+        for (const j of fresh) delete j.started
+        signal.throwIfAborted()
+      }
       this.log('收到微信消息', 'WeChat message received')
-      await this.save()
-      signal.throwIfAborted()
     }
     if (job.started) {
       this.log('中断的消息未重发，请在 Orca 核对。', 'Interrupted message withheld. Check Orca.')
@@ -402,17 +437,26 @@ export class Runtime {
   }
   private async poll(link: Link, receive: AbortSignal) {
     let failures = 0
+    let unsaved: 'batch' | 'cursor' | undefined
     while (!receive.aborted) {
       const started = Date.now()
       try {
-        const result = await link.updates(this.state.cursor, receive)
-        if (receive.aborted) return
+        // Retry the write before using the new cursor. An empty later poll
+        // would otherwise leave the original batch asleep until another arrival.
+        if (!unsaved) {
+          const result = await link.updates(this.state.cursor, receive)
+          if (receive.aborted) return
+          failures = 0
+          const prior = this.state.cursor,
+            size = this.state.pending.length
+          enqueue(this.state, result.msgs ?? [], result.get_updates_buf)
+          if (this.state.pending.length > size) unsaved = 'batch'
+          else if (prior !== this.state.cursor) unsaved = 'cursor'
+        }
+        if (unsaved) await this.save()
         failures = 0
-        const prior = this.state.cursor,
-          size = this.state.pending.length
-        enqueue(this.state, result.msgs ?? [], result.get_updates_buf)
-        const added = this.state.pending.length > size
-        if (prior !== this.state.cursor || added) await this.save()
+        const added = unsaved === 'batch'
+        unsaved = undefined
         if (added) this.wake?.()
         if (!added && Date.now() - started < 2000) await delay(2000, undefined, { signal: receive })
       } catch (e) {
@@ -421,11 +465,12 @@ export class Runtime {
           this.expire()
           return
         }
-        if (e instanceof Error && e.name === 'TimeoutError') continue
-        if (!failures) this.log('连接中断，正在重试', 'Connection interrupted. Retrying.')
-        await delay(Math.min(60000, 3000 * 2 ** Math.min(failures++, 5)), undefined, {
-          signal: receive
-        }).catch(() => {})
+        if (!unsaved && e instanceof Error && e.name === 'TimeoutError') continue
+        if (!failures) {
+          if (unsaved) this.log('接收状态保存失败，正在重试。', 'Could not save inbox state. Retrying.')
+          else this.log('连接中断，正在重试', 'Connection interrupted. Retrying.')
+        }
+        await this.retryDelay(failures++, receive).catch(() => {})
       }
     }
   }

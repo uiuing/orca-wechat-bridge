@@ -1,4 +1,5 @@
 import { rmdir, mkdir } from 'node:fs/promises'
+import { randomBytes } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { key, MiB, type HistoryStore, type Row } from './history-store.ts'
@@ -6,6 +7,29 @@ import { listenLocal, postLocal } from './progress-ipc.ts'
 
 const reference = /^[a-f0-9]{16}\.[a-f0-9]{32}$/
 const identifier = /^[a-f0-9]{32}$/
+const shortId = /^[a-f0-9]{12}$/
+
+// Labels are independent of the access reference and exist only for this turn.
+export class TurnLabels {
+  private byId = new Map<string, string>()
+  private byLabel = new Map<string, string>()
+  label(id: string) {
+    const known = this.byId.get(id)
+    if (known) return known
+    let label: string
+    do label = randomBytes(6).toString('hex')
+    while (this.byLabel.has(label))
+    this.byId.set(id, label)
+    this.byLabel.set(label, id)
+    return label
+  }
+  resolve(value: string) {
+    return this.byLabel.get(value) ?? value
+  }
+  lookup(id: string) {
+    return this.byId.get(id)
+  }
+}
 const directory = (ref: string) => join(tmpdir(), 'wxh-' + ref.slice(0, 16))
 const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value)) + 1
 const maximum = 32768
@@ -36,7 +60,7 @@ function parse(args: Params) {
   if (get !== undefined) {
     if (
       typeof get !== 'string' ||
-      !identifier.test(get) ||
+      (!identifier.test(get) && !shortId.test(get)) ||
       query !== undefined ||
       cursor !== undefined ||
       limit !== undefined
@@ -132,12 +156,15 @@ export async function queryHistory(
   args: Params,
   cursors: Map<string, Cursor>,
   valid: (at: number) => boolean,
-  observed?: (row: Row) => void
+  observed?: (row: Row) => void,
+  labels?: TurnLabels
 ) {
   const p = parse(args)
   return store.query(scope, async (rows, read) => {
     if (p.mode === 'get') {
-      const row = await read(p.get)
+      const id = labels?.resolve(p.get) ?? p.get
+      if (!identifier.test(id)) return { status: 'unavailable' }
+      const row = await read(id)
       if (!row || !valid(row.messageAt) || p.offset > row.codePoints) return { status: 'unavailable' }
       const chars = Array.from(row.body ?? '').slice(p.offset, p.offset + p.length)
       if (!valid(row.messageAt)) return { status: 'unavailable' }
@@ -169,7 +196,7 @@ export async function queryHistory(
       if (row && valid(row.messageAt)) {
         cost += Buffer.byteLength(row.body ?? '')
         if (!p.query || row.body?.toLowerCase().includes(p.query)) {
-          const item = preview(row)
+          const item = { ...preview(row), alias: labels?.lookup(row.id) }
           if (bytes([...items, item]) > maximum - 128) break
           items.push(item)
           observed?.(row)
@@ -193,7 +220,8 @@ export async function historyChannel(
   sessionId: string,
   active: () => boolean,
   valid: (at: number) => boolean,
-  observed: (row: Row) => void
+  observed: (row: Row) => void,
+  labels: TurnLabels
 ) {
   const ref = key().slice(0, 16) + '.' + key()
   const dir = directory(ref)
@@ -213,7 +241,8 @@ export async function historyChannel(
         args,
         cursors,
         (at) => live() && valid(at) && !signal.aborted,
-        observed
+        observed,
+        labels
       )
       if (!live() || signal.aborted || bytes(reply) > maximum) return 'rejected'
       return JSON.stringify(reply)

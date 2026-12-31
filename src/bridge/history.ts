@@ -6,7 +6,7 @@ import type { Binding } from './idle.ts'
 import type { State } from './config.ts'
 import type { Job, Member } from './inbound.ts'
 import { HistoryStore, key, MiB, type Attachment, type Row } from './history-store.ts'
-import { historyChannel } from './history-query.ts'
+import { historyChannel, TurnLabels } from './history-query.ts'
 
 const day = 86400000
 const opaque = /^[a-f0-9]{32}$/
@@ -67,7 +67,7 @@ function content(
   return { body, codePoints: Array.from(body).length }
 }
 
-export function declaration(text: string, allowed: Set<string>) {
+export function declaration(text: string, allowed: Set<string>, labels?: TurnLabels) {
   const lines = linesOf(text.replaceAll('\r\n', '\n').trimEnd())
   const controls = lines.filter((l) => !l.literal && /^\s*\[WECHAT_ANSWERED\b/.test(l.value))
   if (!controls.length) return { text, answered: [], covered: [] }
@@ -82,8 +82,9 @@ export function declaration(text: string, allowed: Set<string>) {
     .trim()
     .match(/^\[WECHAT_ANSWERED(?: ids=([a-f0-9,]+))?(?: covered=([a-f0-9,]+))?\]$/)
   if (!match) return invalid
-  const answered = match[1]?.split(',') ?? []
-  const covered = match[2]?.split(',') ?? []
+  const resolve = (id: string) => labels?.resolve(id) ?? id
+  const answered = match[1]?.split(',').map(resolve) ?? []
+  const covered = match[2]?.split(',').map(resolve) ?? []
   const ids = [...answered, ...covered]
   if (
     ids.length > 256 ||
@@ -351,7 +352,8 @@ export class History {
     try {
       const previous = await this.store.pending(scope, members[0].job!.history!.seq)
       if (!active()) return
-      const socket = await historyChannel(this.store, scope, session, active, valid, remember)
+      const labels = new TurnLabels()
+      const socket = await historyChannel(this.store, scope, session, active, valid, remember, labels)
       const close = async () => {
         revoked = true
         this.turns.delete(close)
@@ -367,21 +369,31 @@ export class History {
       }
       // Send only identifiers, never unsolicited historical bodies. A
       // candidate reply signals uncertainty; inspect it before answering.
-      const pending = previous
-        .filter((row) => valid(row.messageAt))
-        .map(({ id, checkReply, messageAt }) => {
-          observed.set(id, messageAt)
-          return { id, checkReply }
-        })
+      const pending: string[] = [], checkReply: string[] = []
+      for (const row of previous) {
+        if (!valid(row.messageAt)) continue
+        observed.set(row.id, row.messageAt)
+        const group = row.checkReply ? checkReply : pending
+        group.push(labels.label(row.id))
+      }
+      const header =
+        '[WECHAT_HISTORY ref=' + socket.ref +
+        (pending.length ? ' pending=' + pending.join(',') : '') +
+        (checkReply.length ? ' checkReply=' + checkReply.join(',') : '') +
+        ' read-only]\n'
       return {
         ref: socket.ref,
-        pending,
+        header,
+        label: (id: string) => active() ? labels.label(id) : undefined,
         close,
         accepted: socket.accepted,
-        eligible: () =>
+        eligible: (includePrior = true) =>
           this.scope(bot) === scope && binding.historyAllowed && this.permissions.get(binding) === auth
-            ? [...observed].filter(([, at]) => valid(at)).map(([id]) => id)
-            : []
+            ? {
+                labels,
+                prior: includePrior ? [...observed].filter(([, at]) => valid(at)).map(([id]) => id) : []
+              }
+            : undefined
       }
     } catch {
       this.warn()

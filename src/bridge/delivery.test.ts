@@ -141,6 +141,187 @@ test('runtime dispatches across bots and read commands, with per-bot FIFO and in
     assert.equal(r.state.seen.length, 6)
     assert.equal(JSON.parse(await readFile(join(r.dir, 'state.json'), 'utf8')).pending.length, 0)
   }))
+test('failed startup stays paused and a later start resumes the inbox with one receiver', () =>
+  fixture(async (r, link, sent) => {
+    enqueue(r.state, [message('retained')], 'checkpoint')
+    r.state.enabled = true
+    await r.save()
+    const consume = r.consume.bind(r)
+    let polls = 0
+    const wait = link.updates
+    link.updates = async (cursor, s) => {
+      polls++
+      return wait(cursor, s)
+    }
+    r.consume = (_, rx, tx) => consume(link, rx, tx)
+    const save = r.save.bind(r)
+    r.save = async () => { throw Error('disk unavailable') }
+    await r.init()
+    assert.equal(r.mode, 'paused')
+    assert.equal(r.state.enabled, false)
+    await assert.rejects(request(r, { action: 'start' }, signal), /disk unavailable/)
+    assert.equal(r.mode, 'paused')
+    assert.equal(polls, 0)
+    assert.equal(r.state.logs.filter((l) => l.en.includes('Could not start reception')).length, 2)
+    assert.equal(r.state.logs.some((l) => l.en === 'WeChat started'), false)
+    assert.equal(r.state.pending.length, 1)
+    assert.equal(r.state.pending[0].started, undefined)
+    r.save = save
+    r.bridge.client.ask = async () => ({ text: 'ok', page: undefined })
+    const starts = await Promise.allSettled([1, 2].map(() => request(r, { action: 'start' }, signal)))
+    assert.deepEqual(starts.map((v) => v.status), ['fulfilled', 'rejected'])
+    assert.equal(r.mode, 'online')
+    await until(() => !r.state.pending.length)
+    await r.stop()
+    assert.equal(polls, 1)
+    assert.equal(r.mode, 'paused')
+    assert.equal(r.state.cursor, 'checkpoint')
+    assert.deepEqual(sent, ['context retained → ok'])
+    await r.start()
+    assert.equal(polls, 2)
+    await r.stop()
+    assert.equal(sent.length, 1)
+  }))
+
+for (const batch of [true, false])
+  test('persist before the next poll after repeated failures, batch=' + batch, () =>
+    fixture(async (r, link, sent) => {
+      const save = r.save.bind(r)
+      const retry = gate()
+      const attempts: number[] = []
+      let failures = 2
+      r.save = async (...args) => {
+        if (failures-- > 0) throw Error('temporary write failure')
+        await save(...args)
+      }
+      r.retryDelay = async (n) => {
+        attempts.push(n)
+        if (n === 1) await retry.promise
+      }
+      const polls: string[] = []
+      const wait = link.updates
+      link.updates = async (cursor, s) => {
+        polls.push(cursor)
+        if (polls.length === 1)
+          return { msgs: batch ? [message('one'), message('one')] : [], get_updates_buf: 'next' }
+        return wait(cursor, s)
+      }
+      let dispatched = 0
+      const handle = r.bridge.handle.bind(r.bridge)
+      r.bridge.handle = async (...args) => {
+        dispatched++
+        const disk = JSON.parse(await readFile(join(r.dir, 'state.json'), 'utf8'))
+        assert.equal(disk.cursor, 'next')
+        assert.equal(disk.pending[0].id, 'one')
+        assert.equal(disk.pending[0].started, undefined)
+        return handle(...args)
+      }
+      r.bridge.client.ask = async () => ({ text: 'ok', page: undefined })
+      const stop = new AbortController()
+      const loop = r.consume(link, stop.signal, signal)
+      try {
+        await until(() => attempts.length === 2)
+        assert.deepEqual(attempts, [0, 1])
+        assert.deepEqual(polls, [''])
+        assert.equal(dispatched, 0)
+        assert.equal(r.state.logs.filter((l) => l.en.includes('save inbox state')).length, 1)
+        retry.release()
+        await until(() => polls.length === 2)
+        assert.deepEqual(polls, ['', 'next'])
+        const disk = JSON.parse(await readFile(join(r.dir, 'state.json'), 'utf8'))
+        assert.equal(disk.cursor, 'next')
+        await until(() => !r.state.pending.length)
+        assert.equal(dispatched, batch ? 1 : 0)
+        assert.deepEqual(sent, batch ? ['context one → ok'] : [])
+        assert.deepEqual(r.state.seen, batch ? ['one'] : [])
+      } finally {
+        r.save = save
+        retry.release()
+        stop.abort()
+        await loop
+      }
+    }))
+
+for (const drain of [false, true])
+  test('an uncommitted claim retries in place without marking the batch seen, drain=' + drain, () =>
+    fixture(async (r, link, sent) => {
+      const save = r.save.bind(r)
+      const retry = gate()
+      const calls: string[] = []
+      const ids = drain ? ['one', 'two'] : ['one']
+      const push = await feed(r, link)
+      let failures = drain ? 3 : 1
+      r.save = async (...args) => {
+        if (args[0] && failures-- > 0) throw Error('temporary claim failure')
+        return save(...args)
+      }
+      r.retryDelay = async () => {
+        if (failures === 0) await retry.promise
+      }
+      r.bridge.client.ask = async (_, text) => {
+        const disk = JSON.parse(await readFile(join(r.dir, 'state.json'), 'utf8'))
+        assert.ok(disk.pending.every((j: { started?: boolean }) => j.started))
+        calls.push(text)
+        return { text: 'ok', page: undefined }
+      }
+      try {
+        await push(...ids.map(message), message('one'))
+        await until(() => failures === 0)
+        if (drain) await r.stop(true)
+        else await r.save()
+        const disk = JSON.parse(await readFile(join(r.dir, 'state.json'), 'utf8'))
+        assert.deepEqual(disk.pending.map((j: { id: string }) => j.id), ids)
+        assert.ok(disk.pending.every((j: { started?: boolean }) => !j.started))
+        assert.deepEqual(disk.seen, [])
+        assert.deepEqual(calls, [])
+        assert.deepEqual(sent, [])
+        retry.release()
+        await until(() => !r.state.pending.length)
+        await r.stop()
+        assert.deepEqual(calls, [ids.join('\n')])
+        assert.deepEqual(sent, ['context ' + ids.at(-1) + ' → ok'])
+        assert.deepEqual(r.state.seen, ids)
+        assert.equal(r.state.logs.filter((l) => l.en.includes('save inbox claim')).length, 1)
+        assert.equal(r.state.logs.filter((l) => l.en === 'WeChat message received').length, 1)
+      } finally {
+        retry.release()
+      }
+    }))
+
+for (const stage of ['poll', 'claim'])
+  test('stop interrupts ' + stage + ' backoff and restart resumes only unclaimed work', () =>
+    fixture(async (r, link, sent) => {
+      const save = r.save.bind(r)
+      const wait = link.updates
+      let polls = 0
+      link.updates = async (cursor, s) => {
+        if (++polls === 1) return { msgs: [message('one'), message('one')], get_updates_buf: 'next' }
+        return wait(cursor, s)
+      }
+      const consume = r.consume.bind(r)
+      r.consume = (_, rx, tx) => consume(link, rx, tx)
+      r.bridge.client.ask = async () => ({ text: 'ok', page: undefined })
+      r.save = async (...args) => {
+        if (r.state.cursor && (stage === 'poll' || args[0])) throw Error('disk unavailable')
+        return save(...args)
+      }
+      await r.start()
+      await until(() => r.state.logs.some((l) => l.en.includes('save inbox')))
+      r.save = save
+      await r.stop()
+      const disk = JSON.parse(await readFile(join(r.dir, 'state.json'), 'utf8'))
+      assert.equal(disk.cursor, 'next')
+      assert.equal(disk.pending.length, 1)
+      assert.equal(disk.pending[0].started, undefined)
+      assert.deepEqual(disk.seen, [])
+      assert.deepEqual(sent, [])
+      await r.init()
+      await r.start()
+      await until(() => !r.state.pending.length)
+      await r.stop()
+      assert.deepEqual(sent, ['context one → ok'])
+      assert.deepEqual(r.state.seen, ['one'])
+    }))
 test('restart with an uncertain claim suppresses duplicates while unclaimed work resumes', () =>
   fixture(async (r, l, sent) => {
     enqueue(r.state, [message('old'), message('new')], 'resumed')
@@ -561,9 +742,9 @@ test('text bursts across polls keep each quote, claim all once and deduplicate o
     const calls: string[] = []
     const claimed: string[][] = []
     const save = r.save.bind(r)
-    r.save = () => {
+    r.save = async (...args) => {
+      await save(...args)
       claimed.push(r.state.pending.filter((job) => job.started).map((job) => job.id))
-      return save()
     }
     r.bridge.client.ask = async (_, text) => {
       const disk = JSON.parse(await readFile(join(r.dir, 'state.json'), 'utf8'))
@@ -1278,12 +1459,12 @@ test('retry save failure keeps completed replies and an ordered retry', () =>
             answer: { text: 'separate', page: undefined }
           }))
         }
-      r.save = async () => {
+      r.save = async (...args) => {
         if (!failed && !r.state.pending.find((j) => j.id === 'two')?.started) {
           failed = true
           throw Error('disk')
         }
-        await save()
+        await save(...args)
       }
       return { placed: Promise.resolve(false), verdict: Promise.resolve({ kind: 'retry' as const }) }
     }
@@ -1358,9 +1539,9 @@ test('unexpected steering error logs no payload and an unclaimed retry skips the
       return { text, page: undefined }
     }
     client.steer = async () => {
-      r.save = () => {
+      r.save = (...args) => {
         saves++
-        return save()
+        return save(...args)
       }
       throw Error('private follow-up content')
     }

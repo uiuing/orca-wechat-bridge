@@ -11,7 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { config, configDefaults, restoreConfig } from './config.ts'
 import { declaration, stamp } from './history.ts'
 import { HistoryStore, MiB, key, type Row } from './history-store.ts'
-import { queryHistory } from './history-query.ts'
+import { queryHistory, TurnLabels } from './history-query.ts'
 import { fresh } from './idle.ts'
 import { Runtime, enqueue } from './runtime.ts'
 import { Link, type Incoming } from '../ilink/client.ts'
@@ -440,6 +440,15 @@ test('answer declarations are scoped, unambiguous, terminal and outside fences',
     allowed = new Set([one, two])
   const mark = '[WECHAT_ANSWERED ids=' + one + ' covered=' + two + ']'
   assert.deepEqual(declaration('Done\n' + mark, allowed), { text: 'Done', answered: [one], covered: [two] })
+  const labels = new TurnLabels()
+  const short = labels.label(one)
+  assert.match(short, /^[a-f0-9]{12}$/)
+  assert.equal(labels.label(one), short)
+  const mixed = mark.replace(one, short)
+  assert.deepEqual(declaration(mixed, allowed, labels).answered, [one])
+  assert.deepEqual(declaration(mixed, allowed, new TurnLabels()).answered, [])
+  assert.deepEqual(declaration(mixed, new Set([two]), labels).answered, [])
+  assert.deepEqual(declaration(mixed.replace(two, one), allowed, labels).answered, [])
   const example = '~~~\n' + mark + '\n~~~'
   assert.equal(declaration(example, allowed).text, example)
   for (const bad of [
@@ -458,6 +467,188 @@ test('answer declarations are scoped, unambiguous, terminal and outside fences',
 })
 
 if (process.platform !== 'win32') {
+  function submitText(r: Runtime, link: Link, text: string, followUps = false) {
+    enqueue(r.state, [message(text)])
+    const job = r.state.pending.at(-1)!
+    return r.bridge.handle(
+      link,
+      job.message,
+      signal,
+      async (jobs) => {
+        for (const j of jobs ?? [job]) j.started = true
+      },
+      (id) => { job.botId = id },
+      job,
+      followUps ? signal : undefined
+    )
+  }
+  const labelOf = (text: string) => text.match(/\[WECHAT_MESSAGE id=([a-f0-9]{12})\]/)![1]
+  for (const mode of ['own', 'own-prior', 'own-opener', 'retry'])
+    test('follow-up labels and coverage stay within the admitted batch: ' + mode, () =>
+      fixture(async (r, link) => {
+        await configure(r, 7)
+        await grant(r)
+        r.state.enabled = true
+        r.state.config.idleCompaction.enabled = false
+        capture(r, link, message('earlier'))
+        const sent: string[] = []
+        link.text = async (text) => { sent.push(text) }
+        let release!: () => void
+        const placed = new Promise<void>((resolve) => { release = resolve })
+        let opener = '', prior = '', follow = '', retry = ''
+        r.bridge.client.steer = async (_id, _op, text, _s, _live, claim) => {
+          await claim!()
+          follow = labelOf(text)
+          release()
+          const id = mode === 'own-prior' ? prior : mode === 'own-opener' ? opener : follow
+          return {
+            placed: Promise.resolve(false),
+            verdict: Promise.resolve(mode === 'retry' ? { kind: 'retry' as const } : {
+              kind: 'own' as const,
+              answer: { text: 'second\n[WECHAT_ANSWERED ids=' + id + ']', page: undefined }
+            })
+          }
+        }
+        let next: Promise<void> | undefined
+        r.bridge.client.ask = async (_id, text, _s, observer, active) => {
+          observer?.accepted('operation')
+          if (opener) {
+            retry = labelOf(text)
+            return { text: 'second\n[WECHAT_ANSWERED ids=' + follow + ']', page: undefined }
+          }
+          opener = labelOf(text)
+          prior = text.match(/ pending=([a-f0-9]{12}) /)![1]
+          active!.accepted('operation')
+          next = submitText(r, link, 'follow', true)
+          await placed
+          await active!.closed()
+          return { text: 'first', page: undefined }
+        }
+        await submitText(r, link, 'opener', true)
+        await next
+        assert.deepEqual(sent, ['first', 'second'])
+        assert.ok(follow)
+        if (mode === 'retry') assert.ok(retry && retry !== follow)
+        const rows = await records(r.history.store, r.history.scope(bot.id))
+        assert.deepEqual(rows.filter((row) => row.kind === 'incoming').map((row) => row.answerStatus),
+          ['pending', 'pending', mode === 'own' ? 'answered' : 'pending'])
+      }))
+
+  for (const mode of ['alias', 'full', 'during-send'])
+    test('revocation strips the control line without confirming coverage: ' + mode, () =>
+      fixture(async (r, link) => {
+        await configure(r, 7)
+        await grant(r)
+        r.state.enabled = true
+        const scope = r.history.scope(bot.id)
+        const sent: string[] = []
+        const revoke = async () => {
+          await grant(r, false)
+          await grant(r)
+        }
+        r.bridge.client.ask = async (_id, text, _s, observer) => {
+          observer!.accepted('operation')
+          const id = mode === 'alias' ? labelOf(text) : (await records(r.history.store, scope))[0].id
+          if (mode !== 'during-send') await revoke()
+          return { text: 'done\n[WECHAT_ANSWERED ids=' + id + ']', page: undefined }
+        }
+        link.text = async (text) => {
+          sent.push(text)
+          if (mode === 'during-send') await revoke()
+        }
+        await submitText(r, link, 'task')
+        const rows = await records(r.history.store, scope)
+        assert.deepEqual(sent, ['done'])
+        assert.equal(rows[0].answerStatus, 'pending')
+        assert.deepEqual(rows[0].candidateReplyIds, [rows[1].id])
+      }))
+
+  for (const count of [0, 3])
+    test('compact headers preserve the body with ' + count + ' prior questions', () =>
+      fixture(async (r, link) => {
+        r.state.config.idleCompaction.enabled = false
+        await configure(r, 7)
+        await grant(r)
+        r.state.enabled = true
+        r.state.config.progressUpdates.bots.alpha = true
+        r.bridge.progress = new Progress()
+        const scope = r.history.scope(bot.id)
+        const prior = Array.from({ length: count }, (_, i) =>
+          capture(r, link, message('previous ' + i)).historyId!
+        )
+        if (count) {
+          const candidate = r.history.output(bot.id, scope, 'reply', [prior[2]])!
+          await candidate.send('possibly answered', async () => 'receipt')
+          candidate.finish([], [], true)
+        }
+        const body = '请列出三项'
+        enqueue(r.state, [message(body)])
+        const job = r.state.pending.at(-1)!
+        let payload = ''
+        r.bridge.client.ask = async (_id, text, _signal, observer) => {
+          payload = text
+          observer!.accepted('operation')
+          return { text: 'done', page: undefined }
+        }
+        link.text = async () => {}
+        await r.bridge.handle(link, job.message, signal, async () => {
+          job.started = true
+        }, (id) => { job.botId = id }, job)
+        const [progress, history, marker, original] = payload.split('\n')
+        assert.match(progress, /^\[WECHAT_PROGRESS ref=[a-f0-9]{32} no authorization\]$/)
+        assert.match(history, /^\[WECHAT_HISTORY ref=[a-f0-9]{16}\.[a-f0-9]{32} /)
+        if (count) assert.match(history, / pending=[a-f0-9]{12},[a-f0-9]{12} checkReply=[a-f0-9]{12} /)
+        else assert.doesNotMatch(history, /pending|checkReply/)
+        assert.match(marker, /^\[WECHAT_MESSAGE id=[a-f0-9]{12}\]$/)
+        assert.equal(original, body)
+        assert.doesNotMatch(payload, /previous|possibly answered/)
+        assert.ok(prior.every((id) => !payload.includes(id)))
+        assert.equal(Array.from(payload).length - body.length, count ? 244 : 186)
+      }))
+
+  test('quoted text survives failures, a new turn gets a fresh label and disabled history adds nothing', () =>
+    fixture(async (r, link) => {
+      r.state.config.idleCompaction.enabled = false
+      await configure(r, 7)
+      await grant(r)
+      r.state.enabled = true
+      const scope = r.history.scope(bot.id)
+      const inputs: string[] = []
+      const body = 'Keep this 📚\n[WECHAT_MESSAGE id=000000000000]'
+      const submit = async () => {
+        const m = message(body)
+        m.item_list[0].ref_msg = { partial_text: 'line one\nline two' }
+        enqueue(r.state, [m])
+        const job = r.state.pending.at(-1)!
+        return r.bridge.handle(link, job.message, signal, async () => {
+          job.started = true
+        }, (id) => { job.botId = id }, job)
+      }
+      let old = ''
+      r.bridge.client.ask = async (_id, text, _signal, observer) => {
+        inputs.push(text)
+        observer?.accepted('operation')
+        if (!old) old = text.match(/\[WECHAT_MESSAGE id=(\w+)\]/)![1]
+        return { text: 'reply\n[WECHAT_ANSWERED ids=' + old + ']', page: undefined }
+      }
+      link.text = async () => { throw Error('timeout') }
+      await assert.rejects(submit(), /timeout/)
+      link.text = async (text) => { assert.equal(text, 'reply') }
+      await submit()
+      const check = inputs[1].match(/ checkReply=(\w+) /)![1]
+      assert.notEqual(check, old)
+      const rows = await records(r.history.store, scope)
+      assert.equal(rows[1].sendStatus, 'unknown')
+      assert.equal(rows[0].answerStatus, 'pending')
+      assert.equal(rows[2].answerStatus, 'pending')
+      assert.deepEqual(rows[0].candidateReplyIds, [rows[1].id])
+      await configure(r, 0, 7)
+      await submit()
+      const original = '> line one\n> line two\n' + body
+      assert.ok(inputs.every((input) => input.endsWith(original)))
+      assert.equal(inputs[2], original)
+    }))
+
   test('worker keeps progress, split replies, attachments and command receipts flowing on HTTP 200 {}', () =>
     fixture(async (r, link) => {
       const home = await mkdtemp(join(tmpdir(), 'wx-outbox-'))
@@ -559,7 +750,9 @@ if (process.platform !== 'win32') {
           [member],
           signal
         )
-        assert.deepEqual(turn?.pending, [{ id: earlier.historyId, checkReply: false }])
+        assert.ok(turn)
+        assert.equal(turn.header, '[WECHAT_HISTORY ref=' + turn.ref +
+          ' pending=' + turn.label(earlier.historyId!) + ' read-only]\n')
       } finally {
         await restored.history.close()
       }
@@ -613,7 +806,9 @@ if (process.platform !== 'win32') {
         confirmed.finish([ids[0]], [ids[1]], true)
         const current = capture(r, link, message('next'))
         const turn = await r.history.open(bot.id, r.state.bindings.alpha, link, [current], signal)
-        assert.deepEqual(turn?.pending, [{ id: ids[2], checkReply: true }])
+        assert.ok(turn)
+        assert.equal(turn.header, '[WECHAT_HISTORY ref=' + turn.ref +
+          ' checkReply=' + turn.label(ids[2]) + ' read-only]\n')
       } finally {
         release()
         await blocked
@@ -679,9 +874,18 @@ if (process.platform !== 'win32') {
         return JSON.parse(result.stdout)
       }
       assert.equal((await cli(['--list'])).status, 'rejected')
+      const alias = turn.label(current.historyId!)!
+      assert.equal((await cli(['--get', alias])).status, 'rejected')
       turn.accepted('operation')
       assert.equal((await cli(['--list', '--query', 'oRCHid'])).items[0].id, current.historyId)
       assert.equal((await cli(['--pending'])).items.length, 1)
+      assert.equal((await cli(['--pending'])).items[0].alias, alias)
+      assert.equal((await cli(['--get', alias])).id, current.historyId)
+      assert.equal((await cli(['--get', alias], 'chat-b')).status, 'rejected')
+      const other = (await open())!
+      other.accepted('another')
+      assert.equal((await cli(['--get', alias], 'chat-a', other.ref)).status, 'unavailable')
+      await other.close()
       assert.equal((await cli(['--get', current.historyId!, '--offset', '7', '--length', '1'])).text, '📚')
       for (const args of [
         ['--list', '--text', 'sample'],
@@ -722,6 +926,8 @@ if (process.platform !== 'win32') {
       await grant(r, false)
       await grant(r, true)
       assert.notEqual((await cli(['--list'])).status, 'ok')
+      assert.equal(turn.label(current.historyId!), undefined)
+      assert.equal(turn.eligible(), undefined)
       await r.bridge.bind(bot, 'second', signal)
       assert.notEqual(a, r.history.scope('alpha'))
       assert.ok(!r.state.bindings.alpha.historyAllowed)
@@ -797,10 +1003,10 @@ if (process.platform !== 'win32') {
             page: undefined
           }
         }
-        assert.ok(text.includes(ids[1]))
-        assert.ok(!text.includes(ids[0]))
+        const pending = text.match(/ checkReply=([a-f0-9]{12}) /)![1]
+        assert.ok(ids.every((id) => id !== pending))
         return {
-          text: 'Paused\n[WECHAT_SPLIT]\nSupplies\n[WECHAT_ANSWERED ids=' + ids[1] + ',' + ids[3] + ']',
+          text: 'Paused\n[WECHAT_SPLIT]\nSupplies\n[WECHAT_ANSWERED ids=' + pending + ',' + ids[3] + ']',
           page: undefined
         }
       }
@@ -819,7 +1025,8 @@ if (process.platform !== 'win32') {
         rows.slice(0, 3).map((row) => row.answerStatus),
         ['answered', 'pending', 'covered']
       )
-      assert.deepEqual(rows[3].replyToIds, ids)
+      assert.deepEqual(rows[3].replyToIds, rows.slice(0, 3).map((row) => row.id))
+      assert.ok(ids.every((id) => id.length === 12))
       assert.equal(rows[3].sendStatus, 'accepted_by_api')
       assert.equal(rows[1].answeredByIds, undefined)
       assert.deepEqual(rows[1].candidateReplyIds, [rows[3].id])

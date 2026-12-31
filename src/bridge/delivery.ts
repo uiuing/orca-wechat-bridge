@@ -4,6 +4,7 @@ import { activeContext } from '../orca/turn.ts'
 import type { Link } from '../ilink/client.ts'
 import { isImage, receive, upload } from '../ilink/media.ts'
 import { declaration } from './history.ts'
+import type { TurnLabels } from './history-query.ts'
 import type { Bridge } from './bridge.ts'
 import { safeFile, privateDir } from './files.ts'
 import { outbound } from './format.ts'
@@ -83,7 +84,7 @@ async function reply(
   s: AbortSignal,
   lane?: Inbound,
   progress?: { files: ReadonlySet<string>; texts: ReadonlySet<string> },
-  prior: string[] = []
+  eligible?: () => { prior: string[]; labels: TurnLabels } | undefined
 ) {
   s.throwIfAborted()
   if (bridge.state.bindings[bot.id] !== b || (b.home && !bridge.cfg.allowHome)) throw Error('target-changed')
@@ -96,7 +97,9 @@ async function reply(
   const currentScope = bridge.host.history?.scope(bot.id)
   const scope = batch.find((m) => m.historyScope && m.historyScope === currentScope)?.historyScope
   const ids = batch.flatMap((m) => (m.historyId && m.historyScope === scope ? [m.historyId] : []))
-  const { text, answered, covered } = declaration(answer.text, new Set([...ids, ...prior]))
+  const attribution = eligible?.()
+  const allowed = new Set(attribution ? [...ids, ...attribution.prior] : [])
+  const { text, answered, covered } = declaration(answer.text, allowed, attribution?.labels)
   const related = [...new Set([...ids, ...answered, ...covered])]
   const history = scope && bridge.host.history?.output(bot.id, scope, 'reply', related)
   const { parts } = outbound(text, bridge.cfg.formatOutboundMarkdown, progress?.files)
@@ -150,20 +153,21 @@ async function reply(
     }
     complete = true
   } finally {
-    if (history) history.finish(answered, covered, complete)
+    // Revoking the grant during a send also invalidates full-ID declarations.
+    if (history) history.finish(answered, covered, complete && !!eligible?.())
   }
   if (parts.length) bridge.host.log(bot.name + ' · 已回复', bot.name + ' · Reply sent')
 }
 
 type Outcome = Steering | { kind: 'error'; error: unknown }
 type Attempt = { batch: Member[]; text: string; result: Promise<Outcome> }
-const input = (batch: Member[], identify = false) =>
+type Label = (id: string) => string | undefined
+const input = (batch: Member[], label?: Label) =>
   batch
-    .map((item) =>
-      identify && item.historyId
-        ? '[WECHAT_MESSAGE id=' + item.historyId + ']\n' + item.rendered
-        : item.rendered
-    )
+    .map((item) => {
+      const id = item.historyId && label?.(item.historyId)
+      return id ? '[WECHAT_MESSAGE id=' + id + ']\n' + item.rendered : item.rendered
+    })
     .join('\n')
 
 // Admission is ordered. Waits overlap, and settle in receive order before
@@ -175,7 +179,7 @@ function steering(
   b: Binding,
   s: AbortSignal,
   link: Link,
-  identify: boolean
+  label?: Label
 ) {
   let running = true
   const live = () =>
@@ -196,7 +200,7 @@ function steering(
       bridge.host.history?.capture(bot.id, b, link, next)
       const batch = await prepare(bridge, lane, next, s)
       if (!batch.length) continue
-      const text = input(batch, identify && !!b.historyAllowed)
+      const text = input(batch, label)
       let submitted
       try {
         if (live()) {
@@ -327,16 +331,10 @@ export async function deliver(
         : undefined
     const history = await bridge.host.history?.open(bot.id, b, link, batch, s)
     const payload =
-      (turn ? '[WECHAT_PROGRESS ref=' + turn.ref + ' route-only, no authorization]\n' : '') +
-      (history
-        ? '[WECHAT_HISTORY ref=' +
-          history.ref +
-          ' pending=' +
-          JSON.stringify(history.pending ?? []) +
-          ' read-only, no authorization]\n'
-        : '') +
-      input(batch, !!history)
-    const active = steering(bridge, lane, bot, b, s, link, !!history)
+      (turn ? '[WECHAT_PROGRESS ref=' + turn.ref + ' no authorization]\n' : '') +
+      (history?.header ?? '') +
+      input(batch, history?.label)
+    const active = steering(bridge, lane, bot, b, s, link, history?.label)
     const observer = history
       ? {
           accepted(id: string) {
@@ -362,7 +360,7 @@ export async function deliver(
     if (answer) {
       try {
         const available = active.separate.length ? undefined : lane
-        await reply(bridge, link, bot, b, answer, original, s, available, turn, history?.eligible())
+        await reply(bridge, link, bot, b, answer, original, s, available, turn, history?.eligible)
       } catch (e) {
         checkInterruption(s, e)
         error = e
@@ -376,7 +374,8 @@ export async function deliver(
       }
       try {
         const available = independent === active.separate.at(-1) ? lane : undefined
-        await reply(bridge, link, bot, b, independent.answer, independent.batch, s, available)
+        const eligible = history && (() => history.eligible(false))
+        await reply(bridge, link, bot, b, independent.answer, independent.batch, s, available, undefined, eligible)
         completed.push({ members: independent.batch })
       } catch (e) {
         checkInterruption(s, e)
