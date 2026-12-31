@@ -282,7 +282,7 @@ export class Orca {
         (v) => typeof v === 'string' && v.trim()
       )
     )
-      throw Error('send-refused')
+      throw Error(now && result?.status !== 'refused' ? 'reply-unverified' : 'send-refused')
     return {
       requestId: receipt.requestId,
       sessionId: chat.sessionId,
@@ -317,7 +317,7 @@ export class Orca {
       }
       if (wait.status === 'refused' || wait.status === 'unproven') {
         // Once attributed to a running turn, retry could execute out of order.
-        if (running) throw Error('reply-unverified')
+        if (running || wait.status === 'unproven') throw Error('reply-unverified')
         return 'retry'
       }
       if (wait.status !== 'done' || wait.outcome !== 'success') throw Error('turn-failed')

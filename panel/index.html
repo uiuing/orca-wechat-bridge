@@ -43,6 +43,27 @@ input:checked{background:#22a561}input:checked::before{transform:translateX(13px
 #notice{position:sticky;top:5px;z-index:1;background:var(--bg);color:var(--action);box-shadow:0 2px 10px #0001;padding:9px;border-radius:8px;cursor:pointer}
 #notice:empty{display:none}
 #target{white-space:pre-line}#logs{padding:0;list-style:none;margin:8px 0}li{display:flex;align-items:baseline;gap:10px;padding:5px 0;font-size:12px}time{font-variant-numeric:tabular-nums;white-space:nowrap}
+#skill{margin:14px 0 16px;padding:13px;border-radius:13px;border:1px solid color-mix(in srgb,var(--action) 20%,var(--bg));background:color-mix(in srgb,var(--action) 5%,var(--bg))}
+#skill h2,#skill button,footer button{display:inline-flex;gap:6px;align-items:center}
+svg{flex-shrink:0;fill:none;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round;stroke-width:1.7}
+#skill h2 svg,#skillHint,#skillFeedback{color:var(--action)}
+#skillPrompt{user-select:text;font:inherit;font-size:12px;cursor:text;background:var(--bg);border:1px solid var(--line);border-radius:8px;margin:8px 0;padding:8px 10px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55;letter-spacing:-.08px}
+#skillPrompt .url{display:inline-block;max-width:100%;direction:ltr}
+@media(min-width:520px){#retention #retentionSummary{text-wrap:balance}}
+#skill .buttons{gap:12px;margin:10px 0 8px}#skill button{font-size:12px}
+#skill:lang(en) .buttons{gap:6px}
+#skill p{margin:5px 0 0;text-wrap:pretty}#skillFeedback:empty{display:none}
+#retention p{margin:7px 0 0;text-wrap:pretty}#retention strong{color:var(--fg);font-weight:550;margin-right:.55em}
+#retention .row{flex-wrap:wrap}#retentionDays{flex:1;min-width:150px;max-width:62%}
+#retentionForm .unit{gap:6px;background:none}
+#retentionForm input{flex:1;width:0;font-variant-numeric:tabular-nums}
+#retentionForm button{flex:none;font-size:12px}
+#retentionForm small{display:block;margin-top:3px}
+#retentionConfirm{margin:9px 0;padding:10px;border-radius:9px;background:var(--fill)}
+#retentionConfirm p{margin-top:0;color:var(--fg)}
+#retention .access{margin-top:9px;padding-top:6px;border-top:1px solid var(--line)}
+footer{text-align:center;border-top:1px solid var(--line);padding-top:12px;font-size:12px}
+@media(max-width:300px){#retentionDays,#retentionForm .unit{min-width:100%}}
 @media(max-width:285px){.row:has(select){display:block;padding:5px 0}select{width:100%}}
 </style>
 </head>
@@ -59,9 +80,25 @@ input:checked{background:#22a561}input:checked::before{transform:translateX(13px
  <div class="flex"><h2>机器人与对话</h2><button class="link" id="refresh">刷新</button></div>
  <label class="row">机器人<select id="bot"></select></label>
  <div class="row"><small id="defaultHint"></small><button class="link" id="makeDefault">设为默认</button></div>
+ <div id="botChat" hidden>
  <label class="row">微信对话<select id="chat"><option>未绑定</option></select></label>
  <div class="buttons"><button class="main" id="bind">绑定所选</button><button id="create">新建对话</button><button class="link" id="unbind">解除绑定</button></div>
  <p id="target"></p>
+ </div>
+ <aside id="skill" aria-labelledby="skillTitle">
+  <h2 id="skillTitle"><svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5C9 3 5 3 2 4v15c3-1 7-1 10 1 3-2 7-2 10-1V4c-3-1-7-1-10 1Zm0 0v15"/></svg>强烈推荐安装微信桥接 Skill</h2>
+  <p>让 Bot 合并多条消息一起答，经授权可汇报进度、发文件，按需查找已保留的消息。</p>
+  <pre id="skillPrompt" role="textbox" tabindex="0" aria-readonly="true" aria-multiline="true" aria-label="安装指令" aria-describedby="skillHint"><span id="skillRequest"></span><span class="url" id="skillRepo"></span><wbr><span class="url" id="skillPath"></span></pre>
+  <p id="skillHint" hidden></p>
+  <div class="buttons">
+   <button class="main" id="copySkill"><svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="13" height="13" rx="3"/><path d="M15 5V4a2 2 0 0 0-2-2H5a3 3 0 0 0-3 3v8a2 2 0 0 0 2 2h1"/></svg>复制安装指令</button>
+   <button class="link" id="skillDocs">查看 GitHub 说明<svg width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13 13 3M4 3h9v9"/></svg></button>
+  </div>
+  <p role="status" id="skillFeedback"></p>
+  <p>复制后发给 AI，仅为指定 Bot 安装，不改全局设置。只验证 Bot 能否识别技能，不发测试消息。</p>
+  <p>复制成功不等于安装成功。未安装也能正常收发。</p>
+ </aside>
+ <div id="botOptions" hidden>
  <label class="row">Agent<select id="agent"></select></label>
  <label class="row">模型<select id="model"></select></label>
  <label class="row">推理强度<select id="effort"></select></label>
@@ -69,6 +106,31 @@ input:checked{background:#22a561}input:checked::before{transform:translateX(13px
  <p id="engineHint">Agent、模型和推理强度会修改该机器人在 Orca 的全局默认设置，桌面端同步生效。切换 Agent 后请新建对话。Fast 模式仅影响当前绑定对话。</p>
  <label class="row">允许中途进度推送<input type="checkbox" id="botProgress" disabled></label>
  <small>仅提供本轮中途回传通道，需配合本插件技能使用，不改变机器人回复风格。</small>
+ </div>
+</section>
+<section id="retention">
+ <div class="row"><h2><label for="retentionDays">消息保留时间</label></h2>
+  <select id="retentionDays" aria-describedby="retentionSummary">
+   <option value="0" selected>不额外保存正文</option><option value="3">3 天</option><option value="7">7 天（推荐）</option><option value="14">14 天</option><option value="30">30 天</option><option value="custom">自定义天数…</option>
+  </select>
+ </div>
+ <form id="retentionForm" hidden novalidate>
+  <div class="row"><label for="customDays">自定义天数</label>
+   <div class="unit"><input type="text" inputmode="numeric" pattern="[0-9]{1,3}" required id="customDays" placeholder="1–365" aria-describedby="daysHelp"><span>天</span><button id="applyDays">应用</button></div>
+  </div>
+  <small id="daysHelp" aria-live="polite"></small>
+ </form>
+ <div id="retentionConfirm" hidden>
+  <p id="retentionWarning" role="alert"></p>
+  <div class="buttons"><button class="danger" id="confirmDays">确认清理</button><button id="cancelDays">取消</button></div>
+ </div>
+ <p id="retentionSummary" role="status"></p>
+ <p><strong>附件</strong>只记脱敏信息，不存内容，不删本地收发原件。</p>
+ <p><strong>容量</strong>单条最多 1 MiB，共 64 MiB，满时先清最早的记录。</p>
+ <p>可随时缩短或关闭，不影响待处理消息和登录凭据。</p>
+ <p>引用缓存（128 个 ID）、去重（1,024 条）和最近活动（40 条）独立管理。</p>
+ <label class="row access">允许回看已保留消息<input type="checkbox" id="historyAccess" aria-describedby="historyHint" disabled></label>
+ <small id="historyHint"></small>
 </section>
 <section>
  <label class="row"><h2>整理 Markdown 排版</h2><input id="format" type="checkbox" checked></label>
@@ -86,6 +148,7 @@ input:checked{background:#22a561}input:checked::before{transform:translateX(13px
  <label class="row">允许绑定主聊天（Home）<input id="home" type="checkbox"></label>
 </details>
 <section><h2>最近活动</h2><ol id="logs"></ol><p id="empty">还没有收发记录。</p></section>
+<footer><button class="link" id="backToSkill">返回微信桥接 Skill 安装指引<svg width="13" height="13" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 14V2M3 7l5-5 5 5"/></svg></button></footer>
 <script src="panel.js"></script>
 </body>
 </html>

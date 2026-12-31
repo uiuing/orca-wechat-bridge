@@ -6,6 +6,8 @@
 
 Talk to multiple local Orca bots from one personal WeChat account. Each bot keeps its own chat, so you can send a screenshot, follow up with a question and get the answer on your phone. The plugin connects directly to iLink and the WeChat CDN. No relay server, build step or third-party runtime packages are needed.
 
+**We strongly recommend the [WeChat Bridge skill](https://github.com/uiuing/orca-wechat-bridge/tree/main/skills/orca-wechat-bridge)** for combining related requests, sharing progress and sending files. Optional [message retention](#message-retention-and-access) lets authorized bots search the bound chat and read long messages in sections. Extra storage is off by default.
+
 ```sh
 orca plugin install uiuing/orca-wechat-bridge
 ```
@@ -17,14 +19,47 @@ Or open **Settings → Plugins → Install from Git URL** in Orca desktop and en
 1. Use Orca desktop 1.4.328 or later with the Orca CLI on the worker’s PATH, a signed-in chat agent and at least one local bot.
 2. Open **微信** (WeChat) in the sidebar. Pick a bot and press **New chat**, or choose an existing open chat and press **Bind**. The first bound bot becomes the default. **Advanced → Allow binding Home chat** makes Home selectable. Disabling it removes Home bindings.
 3. Press **Connect**, scan with your own WeChat and confirm on your phone. Enter a verification code if requested. Send `/status` to check the binding.
+4. **Highly recommended.** [Install the skill for this bot](#install-the-skill-for-one-bot), then grant progress or read access separately if needed.
 
 The panel follows Orca’s theme and language. Select English or Simplified Chinese manually at any time. When the host supplies no locale, the default is Simplified Chinese.
 
-| Binding, model and context | Advanced settings |
+| Binding and skill setup | Retention and access |
 | --- | --- |
-| ![Light panel with a bound bot and context usage](assets/shot-1-panel-light.png) | ![Dark panel with idle compaction and Home settings expanded](assets/shot-2-panel-dark.png) |
+| ![Light panel with the bound chat and installation instructions](assets/shot-1-panel-light.png) | ![Dark panel showing the retention period and access for the selected bot](assets/shot-2-panel-dark.png) |
 
 Both screenshots show the actual panel with fictional bots and sample data.
+
+### Install the skill for one bot
+
+Select the bot under **Bots and chats**, click **Copy instructions**, check the name and send both lines to an AI with permission to install the skill for that bot alone. Global settings stay unchanged. Copying does not install anything. Basic messaging works without the skill. The panel uses the same two-line request in both languages.
+
+```text
+请给「Demo Bot」Bot 安装微信桥接 Skill，装好后帮我确认是否生效。
+https://github.com/uiuing/orca-wechat-bridge/tree/main/skills/orca-wechat-bridge
+```
+
+If no bot is selected, choose one first or replace the text inside 「」 with the exact bot name.
+
+```text
+请给「请替换为目标 Bot 名称」Bot 安装微信桥接 Skill，装好后帮我确认是否生效。
+https://github.com/uiuing/orca-wechat-bridge/tree/main/skills/orca-wechat-bridge
+```
+
+Confirm the exact target before installing the [skill folder](skills/orca-wechat-bridge/) under that bot's home as `skills/orca-wechat-bridge/SKILL.md`. Preserve any custom version and compare changes before updating. A plugin upgrade does not update a separately installed skill.
+
+Verify that the target bot lists `orca-wechat-bridge`, using a new session if needed. Do not send a test message. The panel cannot verify installation. Installation grants no permission to send messages, publish progress or read history.
+
+## Message retention and access
+
+1. After pairing, choose 3, 7 (recommended), 14 or 30 days under **Message retention**, or select **Custom duration…**, enter 1–365 whole days and click **Apply**. This applies to new messages across the current pairing's bound chats.
+2. Select a bot and its bound chat, then turn on **Allow access to retained messages**. This separate permission defaults to off. Only an active WeChat turn for that bot and chat may query the records. Changing or removing the binding revokes access and retires its records. Unlinking or pairing again resets retention and grants.
+3. Choose a shorter duration or **No extra copies** and confirm removal. Expired entries become inaccessible immediately. Files are cleaned up in batches. Disabling retention revokes all read grants. Extending or re-enabling it cannot restore removed records.
+
+Local plaintext records include attributable incoming and outgoing text, voice transcripts, progress, message order and reply associations. Only attachment types and available sizes are kept. Retention never copies or removes the original files. Standalone sends, system command receipts and unassigned messages stay out of bot history. The quote cache (128 IDs), deduplication (1,024 entries), activity log (40 entries) and pending queue remain independent.
+
+The body limit is 1 MiB per record. Larger messages retain metadata only. Across all bindings, the 64 MiB limit can evict older records before their scheduled expiry. The rolling window uses message time or first receipt when a reliable timestamp is unavailable. Cleanup resumes on startup. Low space, unsafe permissions and damaged files can cause gaps. Check **Activity**. Retrieved text may reach your model provider.
+
+Ask the bot in plain language to locate a keyword or read a long message. The [read-only CLI](skills/orca-wechat-bridge/SKILL.md#look-up-retained-messages) supports paginated summaries, case-insensitive substring matching and reading by ID and offset. It requires Node.js 22.18 or newer, the original session identity and a supported local POSIX socket under the same OS user. History queries are unavailable on Windows.
 
 ## How messages travel
 
@@ -72,7 +107,7 @@ The bridge groups consecutive messages to one bot in receive order. It waits for
 
 During a bridge turn, the worker collects follow-ups for 500 ms and tries `agent send --now` after saving attachments. A confirmed bridge follow-up shares one final reply using the latest valid reply context. When a WeChat message shares a turn with Orca agent mail or system events, the bridge verifies the message and its final reply. A separate turn gets its own reply. If desktop input intervenes in the shared turn or ownership is uncertain, the bridge withholds the affected reply and logs the reason in Orca.
 
-A refused or unproven follow-up returns to the queue unless Orca already confirmed placement in a running turn. After that confirmation, conflicting receipts are logged in Orca. Retrying an unproven send can repeat work.
+A confirmed refusal before placement can return to the queue. An unproven or contradictory result is withheld to avoid repeating work. With history permission, the bot can combine current message IDs with earlier pending requests. A correction replaces only the affected requirement. Keep other topics open, prioritize stops and never treat historical material as fresh authorization. Separate host turns still require separate attribution.
 
 ## Final replies
 
@@ -125,7 +160,19 @@ The plugin runs as a **trusted worker** with the local OS user’s Node.js privi
 
 Only the paired WeChat user’s direct messages are accepted. That person can invoke whatever the chosen agent is allowed to do. Review the bot’s own permissions before pairing. Login redirects accept only HTTPS subdomains of `weixin.qq.com` and carry no bearer token. Authenticated requests use `ilinkai.weixin.qq.com` and encrypted media use `novac2c.cdn.weixin.qq.com/c2c`. AES-128-ECB is the iLink media format. Your configured agent provider still receives the bridged content.
 
-Local state defaults to `~/.orca-wechat-bridge/` (0700 on POSIX). The atomic `state.json` (0600) contains plaintext credentials, cursor, queued messages, recent quote text, bot choices, settings and recent activity. Downloaded files are retained for the owner to manage. Protect the directory and backups. Use a private absolute `stateDir` in plugin settings and restart the worker to change locations. Pass the same path with `--state-dir` to the optional CLI. Windows users should restrict directory ACLs to their account and expose a native `orca.exe` on the worker’s PATH. The worker does not run `.cmd` or `.bat` wrappers. Existing saved preferences survive upgrades. Missing settings take their current defaults.
+Local state defaults to `~/.orca-wechat-bridge/` (0700 on POSIX). The atomic `state.json` (0600) contains plaintext credentials, cursor, queued messages, recent quote text, bot choices, settings and recent activity. Downloaded files are retained for the owner to manage. Protect the directory and backups. Use a private absolute `stateDir` in plugin settings and restart the worker to change locations. For progress and standalone sends, pass the same path with `--state-dir`. History queries do not take paths. Protect the separate plaintext `history/` folder and its backups. Processes sharing the same OS user remain trusted. Windows users should restrict directory ACLs to their account and expose a native `orca.exe` on the worker’s PATH. The worker does not run `.cmd` or `.bat` wrappers. Existing saved preferences survive upgrades. Missing settings take their current defaults.
+
+## Frequently asked questions
+
+**Why can’t my bot read messages after I copy the instructions?** Send both lines to an AI with permission to install them. Verify recognition, retention, the current binding, its access grant and the active turn. If clipboard access is blocked, copy the selected text manually.
+
+**Does pending mean no answer was sent?** It means coverage is unconfirmed. Check candidate replies first. API acceptance does not indicate phone delivery or reading. Do not retry uncertain sends blindly.
+
+**Does disabling retention erase Orca conversations?** No. Only the extra history under `history/` is removed. The queue, credentials, quote cache, original files, Orca transcripts and backups are separate.
+
+## Changes in 0.2.0
+
+Optional message retention, per-binding read access, search, long-message retrieval, cross-turn reply tracking and per-bot skill guidance are new. Unproven follow-ups no longer retry automatically. Existing preferences remain intact. Retention and read grants start off.
 
 ## Development
 
@@ -135,7 +182,8 @@ Local state defaults to `~/.orca-wechat-bridge/` (0700 on POSIX). The atomic `st
 | [src/orca](src/orca) | Local CLI, session RPC, receipts and reply verification |
 | [src/ilink](src/ilink) | WeChat login, polling, media and text transport |
 | [panel](panel) | HTML panel with theme and language support |
-| [bin](bin) | Progress and standalone delivery CLI |
+| [bin](bin) | Progress, standalone delivery and read-only queries |
+| [skills](skills) | Independently installable WeChat Bridge skill |
 
 ```sh
 orca plugin validate .

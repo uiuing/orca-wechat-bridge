@@ -80,6 +80,8 @@ export class Progress {
     const { owner, bot, token } = pairing
     const context = job.message.context_token
     const jobId = job.id
+    const historyScope = job.history?.generation === state.retention?.generation && job.history
+      ? host.history?.scope(botId) : undefined
     if (
       this.claimed.has(job) ||
       !job.originalContext ||
@@ -141,9 +143,10 @@ export class Progress {
     let closing: Promise<void> | undefined
 
     const send = async ({ text, file, bytes, event }: Item) => {
+      const history = historyScope && host.history?.output(botId, historyScope, 'progress', [])
       try {
         if (text && active()) {
-          await link.text(
+          const transmit = () => link.text(
             text,
             abort.signal,
             (id, part) => {
@@ -151,6 +154,7 @@ export class Progress {
             },
             context
           )
+          await (history ? history.send(text, transmit) : transmit())
           texts.add(text)
           if (active()) link.refreshTyping()
         }
@@ -160,7 +164,9 @@ export class Progress {
           uploading = false
           if (!active()) return
           files.add(normalize(file))
-          await link.send(media, abort.signal, context)
+          const transmit = () => link.send(media, abort.signal, context)
+          await (history ? history.send({ type: isImage(file) ? 'image' : media.video_item ? 'video' : 'file',
+            bytes: bytes.length }, transmit) : transmit())
           if (active()) link.refreshTyping()
         }
         event.state = 'sent'

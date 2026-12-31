@@ -7,11 +7,13 @@ import { incoming, quoteId, quoteLength, quoteLimit } from './format.ts'
 import { type Binding, deadline, due, fresh, IdleTimers } from './idle.ts'
 import { route, Queue } from './routing.ts'
 import type { Progress } from './progress.ts'
+import type { History } from './history.ts'
 import { describe, type State } from './config.ts'
 
 const commandPattern = /^\/(bots|use|new|continue|status|help|agent|model|effort|fast|compact)(?:\s+(.+))?$/i
 
 export interface Host {
+  history?: History
   state: State
   dir: string
   locale: 'en' | 'zh'
@@ -80,10 +82,13 @@ export class Bridge {
     if (!chat || (chat.home && (!id || !this.cfg.allowHome))) throw Error('no-chat')
     this.clock.clear(bot.id)
     const b = fresh(chat.id, chat.title || chat.id.slice(0, 8), chat.home)
+    this.host.history?.bind(b)
     this.state.bindings[bot.id] = b
+    void this.host.history?.revoke(bot.id)
     this.progress?.recheck()
     if (!this.cfg.defaultBot) this.cfg.defaultBot = bot.id
     await this.host.save()
+    this.host.history?.store.sweep()
     return b
   }
   armAll() {

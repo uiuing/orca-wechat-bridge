@@ -9,6 +9,7 @@ import { Bridge } from './bridge.ts'
 import { type State, initial, describe, restoreConfig, language } from './config.ts'
 import { store, privateDir, readJson } from './files.ts'
 import { Queue } from './routing.ts'
+import { History, stamp } from './history.ts'
 
 export function enqueue(state: State, messages: Incoming[], cursor?: string) {
   const c = state.credentials
@@ -25,6 +26,7 @@ export function enqueue(state: State, messages: Incoming[], cursor?: string) {
     if (originalContext) c.context = message.context_token
     state.pending.push({
       id,
+      history: stamp(state, message),
       // A fallback context remains useful for normal replies, never for progress.
       originalContext,
       message: { ...message, context_token: c.context }
@@ -42,6 +44,7 @@ export class Runtime {
   pairHint = ''
   code?: (s: string) => void
   bridge = new Bridge(this)
+  history: History
   writes = new Queue()
   lifecycle = new Queue()
   private pair?: AbortController
@@ -53,6 +56,7 @@ export class Runtime {
   notify = (_body: string) => {}
   constructor(dir: string) {
     this.dir = dir
+    this.history = new History(this)
   }
   get locale() {
     const pref = this.state.config.language
@@ -66,7 +70,12 @@ export class Runtime {
     for (const [key, saved] of Object.entries(this.state.bindings)) {
       const { id, title, home, last, turns, compactAt, usage, checked, retryAt } = saved
       this.state.bindings[key] = { id, title, home, last, turns, compactAt, usage, checked, retryAt }
+      if (typeof saved.historyId === 'string' && /^[a-f0-9]{32}$/.test(saved.historyId)) {
+        this.state.bindings[key].historyId = saved.historyId
+        this.state.bindings[key].historyAllowed = saved.historyAllowed === true
+      }
     }
+    this.history.restore()
     this.mode = this.state.expired ? 'expired' : this.state.credentials ? 'paused' : 'offline'
     if (this.state.enabled && this.state.credentials && !this.state.expired) await this.start()
   }
@@ -90,6 +99,7 @@ export class Runtime {
       logs: logs.map((l) => ({ at: l.at, text: l[this.locale] })),
       locale: this.locale,
       mode: this.mode,
+      historySupported: process.platform !== 'win32',
       qr: this.qr,
       pairHint: this.pairHint,
       verify: Boolean(this.code)
@@ -128,7 +138,9 @@ export class Runtime {
             bindings: this.state.bindings,
             credentials
           }
+          this.history.reset()
           await this.start()
+          this.history.store.sweep()
         })
       })
       .catch((e) => {
@@ -234,6 +246,7 @@ export class Runtime {
     this.state.expired = true
     this.state.enabled = false
     this.mode = 'expired'
+    void this.history.revoke()
     void this.disableProgress()
     this.receiver?.abort()
     this.delivery?.abort()
@@ -254,8 +267,9 @@ export class Runtime {
     this.wake?.()
     this.bridge.clock.stop()
     const closing = this.disableProgress()
+    const historyClosing = this.history.revoke()
     if (!drain) this.delivery?.abort()
-    await closing
+    await Promise.all([closing, historyClosing])
     if (drain && this.loop) {
       this.mode = 'draining'
       await this.save()
@@ -265,6 +279,8 @@ export class Runtime {
     this.bridge.clock.stop()
     this.mode = this.state.expired ? 'expired' : this.state.credentials ? 'paused' : 'offline'
     await this.save()
+    if (shutdown) await this.history.close()
+    else await this.history.store.flush()
   }
   async logout() {
     await this.stop()
@@ -272,6 +288,7 @@ export class Runtime {
     this.bridge.settingsRevision = {}
     this.mode = 'offline'
     await this.save()
+    this.history.store.sweep()
   }
   async consume(link: Link, receive: AbortSignal, send: AbortSignal) {
     const incoming = AbortSignal.any([receive, send])

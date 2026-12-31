@@ -12,7 +12,7 @@ export function request(r: Runtime, input: Record<string, unknown>, s: AbortSign
     return dispatch(r, input, s)
   }
   // Only connection transitions and short local writes share this lock.
-  return ['login', 'verify', 'start', 'stop', 'drain', 'logout', 'configure'].includes(
+  return ['login', 'verify', 'start', 'stop', 'drain', 'logout', 'configure', 'historyAccess'].includes(
     String(input.action)
   )
     ? r.lifecycle.run('actions', run)
@@ -23,6 +23,23 @@ async function dispatch(r: Runtime, input: Record<string, unknown>, s: AbortSign
   const { client } = bridge
   const action = input.action
   if (action === 'view') return r.snapshot()
+  if (action === 'historyAccess') {
+    const bot = input.bot
+    if (typeof bot !== 'string' || !Object.hasOwn(state.bindings, bot) || typeof input.allowed !== 'boolean')
+      throw Error('invalid')
+    const b = state.bindings[bot]
+    if (
+      !state.config.retentionDays ||
+      !b.historyId ||
+      b.historyId !== input.binding ||
+      b.id !== input.chat ||
+      !r.history.scope(bot) ||
+      (input.allowed && (state.expired || process.platform === 'win32'))
+    )
+      throw Error('target-changed')
+    await r.history.access(bot, b, input.allowed)
+    return r.snapshot()
+  }
   if (action === 'configure') {
     const patch = input.patch as Partial<Config>
     const object = (value: unknown) => !!value && typeof value === 'object' && !Array.isArray(value)
@@ -34,17 +51,28 @@ async function dispatch(r: Runtime, input: Record<string, unknown>, s: AbortSign
       ...patch,
       progressUpdates: { bots: { ...state.config.progressUpdates.bots, ...progress?.bots } }
     })
+    if (Object.hasOwn(patch, 'retentionDays')) {
+      if (
+        Object.keys(patch).length !== 1 ||
+        (next.retentionDays < state.config.retentionDays && input.confirmDays !== state.config.retentionDays)
+      )
+        throw Error('invalid')
+      await r.history.configure(next.retentionDays)
+      return r.snapshot()
+    }
     if (!next.allowHome)
       for (const [key, b] of Object.entries(state.bindings))
         if (b.home) {
           bridge.clock.clear(key)
           delete state.bindings[key]
+          void r.history.revoke(key)
         }
     if (patch.idleCompaction) for (const b of Object.values(state.bindings)) b.checked = false
     state.config = next
     if (patch.progressUpdates || patch.allowHome !== undefined) await r.syncProgress()
     if (patch.idleCompaction) bridge.armAll()
     await r.save()
+    if (patch.allowHome !== undefined) r.history.store.sweep()
     return r.snapshot()
   }
   if (action === 'login') await r.pairLogin()
@@ -87,8 +115,7 @@ async function dispatch(r: Runtime, input: Record<string, unknown>, s: AbortSign
           ? [
               current.model,
               current.effort,
-              current.serviceTier ??
-                (typeof current.fastMode === 'boolean' ? 'Fast ' + current.fastMode : '')
+              current.serviceTier ?? (typeof current.fastMode === 'boolean' ? 'Fast ' + current.fastMode : '')
             ]
               .filter(Boolean)
               .join(' · ')
@@ -105,8 +132,7 @@ async function dispatch(r: Runtime, input: Record<string, unknown>, s: AbortSign
           const field = input.field as Field
           if (!['agent', 'model', 'fast', 'effort'].includes(field)) throw Error('invalid')
           const id = field === 'fast' ? (await bridge.target(bot, s)).b.id : undefined
-          if (field === 'fast' && input.chat !== undefined && input.chat !== id)
-            throw Error('target-changed')
+          if (field === 'fast' && input.chat !== undefined && input.chat !== id) throw Error('target-changed')
           await client.set(bot, field, String(input.value), s, id)
           break
         }
@@ -118,12 +144,14 @@ async function dispatch(r: Runtime, input: Record<string, unknown>, s: AbortSign
         case 'unbind':
           bridge.clock.clear(bot.id)
           delete state.bindings[bot.id]
+          void r.history.revoke(bot.id)
           bridge.progress?.recheck()
           break
         default:
           throw Error('invalid')
       }
       await r.save()
+      if (action === 'unbind') r.history.store.sweep()
     })
   }
   return r.snapshot()
@@ -152,7 +180,9 @@ export default async function activate(orca: OrcaWorkerApi) {
     orca.panels.post('changed')
   }
   r.notify = (body) => {
-    void orca.host.call('notifications.show', { title: r.locale === 'zh' ? 'Orca 微信桥接' : 'WeChat Bridge', body }).catch(() => {})
+    void orca.host
+      .call('notifications.show', { title: r.locale === 'zh' ? 'Orca 微信桥接' : 'WeChat Bridge', body })
+      .catch(() => {})
   }
   await r.init()
   r.change()

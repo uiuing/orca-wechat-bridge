@@ -6,7 +6,7 @@ import { privateDir } from './files.ts'
 export type ProgressStatus = 'accepted' | 'duplicate' | 'conflict' | 'closed' | 'rejected'
 const limit = 16384
 
-type SocketName = 'p.sock' | 'q.sock'
+type SocketName = 'p.sock' | 'q.sock' | 'h.sock'
 async function endpoint(dir: string, name: SocketName) {
   if (process.platform === 'win32') throw Error('unsupported')
   const info = await lstat(dir)
@@ -83,7 +83,10 @@ export async function listenLocal(
       if (!raw.includes('\n')) return
       submitted = true
       const respond = (status: string) => {
-        if (!connection.signal.aborted) socket.end(JSON.stringify({ status }) + '\n')
+        if (connection.signal.aborted) return
+        if (name === 'h.sock' && status.startsWith('{') && Buffer.byteLength(status) < 32768)
+          socket.end(status + '\n')
+        else socket.end(JSON.stringify({ status: name === 'h.sock' ? 'rejected' : status }) + '\n')
       }
       try {
         void submit(JSON.parse(raw), connection.signal).then(respond, () => respond('rejected'))
@@ -148,13 +151,14 @@ export async function postLocal(dir: string, name: SocketName, request: object):
       let reply = ''
       socket.on('data', (chunk) => {
         reply += chunk
-        if (reply.length > 128) {
+        if (Buffer.byteLength(reply) > (name === 'h.sock' ? 32768 : 128)) {
           resolve('rejected')
           return socket.destroy()
         }
         if (!reply.includes('\n')) return
         try {
           const { status } = JSON.parse(reply)
+          if (name === 'h.sock') return resolve(reply.trim())
           resolve(typeof status === 'string' ? status : 'rejected')
         } catch {
           resolve('rejected')

@@ -27,12 +27,17 @@ async function mount(bots = [{ id: 'demo', name: 'Demo' }], setup?: (r: Runtime)
     focus() {
       doc.activeElement = this
     }
+    selected = false
+    select() {
+      this.selected = true
+    }
     setAttribute() {}
     removeAttribute() {}
     append() {}
     onclick!: () => Promise<void>
     onchange!: () => Promise<void>
     oninput!: () => void
+    onsubmit!: (event: { preventDefault(): void }) => Promise<void>
   }
   class Option {
     value: string
@@ -61,6 +66,7 @@ async function mount(bots = [{ id: 'demo', name: 'Demo' }], setup?: (r: Runtime)
     body: {},
     documentElement: {},
     activeElement: null as Control | null,
+    getSelection: () => ({ selectAllChildren: (node: Control) => node.select() }),
     createTreeWalker: () => {
       let i = -1
       return {
@@ -107,7 +113,8 @@ async function mount(bots = [{ id: 'demo', name: 'Demo' }], setup?: (r: Runtime)
             chats: [{ id: 'a', title: 'A', home: false }],
             choice: { options: { agent: ['test'] }, current: { agent: 'test' } }
           }
-        if (data.patch) await request(r, data, new AbortController().signal)
+        if (data.patch || data.action === 'historyAccess')
+          await request(r, data, new AbortController().signal)
         return structuredClone(r.snapshot())
       }
     }
@@ -142,10 +149,7 @@ test('panel follows host locale, translates all static labels and binds only on 
   for (const token of ['foreground', 'border', 'muted-foreground', 'destructive'])
     assert.ok(html.includes('--orca-' + token + ','))
   assert.doesNotMatch(html, /id="(?:prompt|progress|template|rotateIdle|rotateTurns|daily)"/)
-  assert.match(
-    html,
-    /<details><summary>高级设置<\/summary>[^]*id="idle" checked[^]*id="home"[^]*<\/details>/
-  )
+  assert.match(html, /<details><summary>高级设置<\/summary>[^]*id="idle" checked[^]*id="home"[^]*<\/details>/)
   assert.equal(nodes.status.textContent, '未连接')
   assert.equal(nodes.idle.checked, true)
   assert.equal(nodes.home.checked, false)
@@ -230,6 +234,121 @@ test('changing language updates the empty bot selector beside the progress contr
   nodes.language.value = 'en'
   await nodes.language.onchange()
   assert.equal(nodes.bot.options[0].text, 'No bots')
+})
+test('skill instructions target only an unambiguous bot and match both guides exactly', async () => {
+  const { nodes, context, calls } = await mount([
+    { id: 'demo', name: 'Demo Bot' },
+    { id: 'unsafe', name: 'Other」\nhttps://example.invalid' },
+    { id: 'one', name: 'Shared' },
+    { id: 'two', name: 'SHARED' }
+  ])
+  const docs = await Promise.all(['README.md', 'README.en.md'].map((p) => readFile(p, 'utf8')))
+  const url = 'https://github.com/uiuing/orca-wechat-bridge/tree/main/skills/orca-wechat-bridge'
+  const expected = (name: string) =>
+    '请给「' + name + '」Bot 安装微信桥接 Skill，装好后帮我确认是否生效。\n' + url
+  const selected = expected('Demo Bot')
+  const placeholder = expected('请替换为目标 Bot 名称')
+  for (const doc of docs)
+    for (const text of [selected, placeholder]) assert.ok(doc.includes('\n' + text + '\n'))
+  let copied: string | undefined, opened: string | undefined
+  const clipboard = {
+    writeText: async (text: string) => {
+      copied = text
+    }
+  }
+  Object.assign(context, { navigator: { clipboard } })
+  Object.assign(context.orca, {
+    shell: {
+      openExternal: async (link: string) => {
+        opened = link
+        return { opened: true }
+      }
+    }
+  })
+  const before = calls.length
+  const instruction = () =>
+    nodes.skillRequest.textContent + nodes.skillRepo.textContent + nodes.skillPath.textContent
+  assert.equal(instruction(), selected)
+  assert.equal(opened, undefined)
+  await nodes.copySkill.onclick()
+  assert.equal(copied, selected)
+  assert.match(nodes.skillFeedback.textContent, /已复制/)
+  await nodes.skillDocs.onclick()
+  assert.equal(opened, url)
+  assert.equal(calls.length, before)
+  clipboard.writeText = async () => {
+    throw Error('blocked')
+  }
+  await nodes.copySkill.onclick()
+  assert.equal(nodes.skillPrompt.selected, true)
+  assert.match(nodes.skillFeedback.textContent, /Ctrl\+C/)
+  for (const id of ['unsafe', 'one', '']) {
+    nodes.bot.value = id
+    await nodes.bot.onchange()
+    assert.equal(instruction(), placeholder)
+    assert.equal(nodes.skillHint.hidden, false)
+    assert.equal(nodes.skillFeedback.textContent, '')
+  }
+  nodes.language.value = 'en'
+  await nodes.language.onchange()
+  assert.equal(instruction(), placeholder)
+  assert.match(nodes.skillHint.textContent, /Choose a bot/)
+  Object.assign(context.orca, { shell: undefined })
+  await nodes.skillDocs.onclick()
+  assert.match(nodes.skillFeedback.textContent, /second line/)
+})
+test('retention presets, custom duration, confirmation and bound chat access', async () => {
+  const { nodes, calls, r, changed } = await mount()
+  r.state.credentials = { owner: 'sample', token: 'fixture', bot: 'bridge' }
+  r.state.bindings.demo = fresh('a', 'A')
+  r.mode = 'paused'
+  r.history.store.sweep = () => {}
+  await changed()
+  assert.equal(nodes.historyAccess.disabled, true)
+  assert.equal(nodes.retentionForm.hidden, true)
+  nodes.retentionDays.value = '7'
+  await nodes.retentionDays.onchange()
+  assert.equal(r.state.config.retentionDays, 7)
+  assert.equal(nodes.retentionForm.hidden, true)
+  assert.equal(nodes.historyAccess.disabled, false)
+  nodes.historyAccess.checked = true
+  await nodes.historyAccess.onchange()
+  assert.equal(r.state.bindings.demo.historyAllowed, true)
+  nodes.retentionDays.value = 'custom'
+  await nodes.retentionDays.onchange()
+  assert.equal(nodes.retentionForm.hidden, false)
+  async function apply(value: string) {
+    nodes.customDays.value = value
+    nodes.customDays.oninput()
+    await nodes.retentionForm.onsubmit({ preventDefault() {} })
+  }
+  for (const bad of ['', '0', '-1', '1.5', '1e2', '366', ' 7', '7天']) {
+    await apply(bad)
+    assert.match(nodes.daysHelp.textContent, /原设置未变/)
+    assert.match(nodes.retentionSummary.textContent, /最近 7 天/)
+  }
+  await apply('365')
+  await changed()
+  assert.equal(nodes.customDays.value, '365')
+  assert.equal(nodes.retentionForm.hidden, false)
+  nodes.retentionDays.value = '3'
+  await nodes.retentionDays.onchange()
+  assert.equal(nodes.retentionConfirm.hidden, false)
+  assert.equal(r.state.config.retentionDays, 365)
+  await nodes.cancelDays.onclick()
+  assert.equal(nodes.retentionDays.value, 'custom')
+  await apply('1')
+  await nodes.confirmDays.onclick()
+  assert.equal(r.state.config.retentionDays, 1)
+  nodes.retentionDays.value = '0'
+  await nodes.retentionDays.onchange()
+  assert.equal(r.state.config.retentionDays, 1)
+  await nodes.confirmDays.onclick()
+  assert.equal(nodes.retentionForm.hidden, true)
+  assert.equal(nodes.historyAccess.disabled, true)
+  assert.equal(nodes.historyAccess.checked, false)
+  assert.equal(r.state.config.retentionDays, 0)
+  assert.equal(calls.filter((c) => c.action === 'configure').length, 4)
 })
 test('custom minutes survive changed events and invalid values revert to the saved numbers', async () => {
   const { r, nodes, changed, doc } = await mount()

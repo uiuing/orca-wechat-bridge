@@ -3,6 +3,7 @@ import type { Incoming, Credentials } from '../ilink/client.ts'
 export const configDefaults = {
   language: 'auto',
   defaultBot: '',
+  retentionDays: 0,
   allowHome: false,
   botAliases: {} as Record<string, string>,
   progressUpdates: { bots: {} as Record<string, boolean> },
@@ -40,6 +41,7 @@ export function config(input: Config): Config {
     },
     language: input.language,
     defaultBot: input.defaultBot,
+    retentionDays: number(input.retentionDays, 0, 365),
     allowHome: bool(input.allowHome),
     botAliases: Object.fromEntries(entries),
     formatOutboundMarkdown: bool(input.formatOutboundMarkdown),
@@ -54,6 +56,8 @@ export function restoreConfig(saved: Partial<Config> = {}): Config {
   return config({
     ...configDefaults,
     ...saved,
+    retentionDays: Number.isInteger(saved.retentionDays) && saved.retentionDays! >= 1 &&
+      saved.retentionDays! <= 365 ? saved.retentionDays! : 0,
     progressUpdates: { ...configDefaults.progressUpdates, ...saved.progressUpdates },
     idleCompaction: { ...configDefaults.idleCompaction, ...saved.idleCompaction }
   })
@@ -68,11 +72,13 @@ export interface State {
   expired: boolean
   cursor: string
   credentials?: Credentials
+  retention?: { generation: string; pairing: string; floor: number; seq: number }
   seen: string[]
   quotes: Record<string, string>
   logs: { at: number; zh: string; en: string }[]
   pending: {
     id: string
+    history?: { generation: string; seq: number; messageAt: number; timeSource: 'received' | 'server' }
     message: Incoming
     originalContext?: boolean
     started?: boolean

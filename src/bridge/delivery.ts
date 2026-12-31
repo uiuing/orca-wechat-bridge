@@ -2,7 +2,8 @@ import { join } from 'node:path'
 import type { Bot, Answer, Steering } from '../orca/client.ts'
 import { activeContext } from '../orca/turn.ts'
 import type { Link } from '../ilink/client.ts'
-import { receive, upload } from '../ilink/media.ts'
+import { isImage, receive, upload } from '../ilink/media.ts'
+import { declaration } from './history.ts'
 import type { Bridge } from './bridge.ts'
 import { safeFile, privateDir } from './files.ts'
 import { outbound } from './format.ts'
@@ -81,55 +82,101 @@ async function reply(
   batch: Member[],
   s: AbortSignal,
   lane?: Inbound,
-  progress?: { files: ReadonlySet<string>; texts: ReadonlySet<string> }
+  progress?: { files: ReadonlySet<string>; texts: ReadonlySet<string> },
+  prior: string[] = []
 ) {
   s.throwIfAborted()
-  if (bridge.state.bindings[bot.id] !== b || (b.home && !bridge.cfg.allowHome))
-    throw Error('target-changed')
+  if (bridge.state.bindings[bot.id] !== b || (b.home && !bridge.cfg.allowHome)) throw Error('target-changed')
   b.turns++
   b.last = Date.now()
   b.checked = false
   delete b.retryAt
   b.usage = activeContext(answer.page)
   await bridge.host.save()
-  const { parts } = outbound(answer.text, bridge.cfg.formatOutboundMarkdown, progress?.files)
+  const currentScope = bridge.host.history?.scope(bot.id)
+  const scope = batch.find((m) => m.historyScope && m.historyScope === currentScope)?.historyScope
+  const ids = batch.flatMap((m) => (m.historyId && m.historyScope === scope ? [m.historyId] : []))
+  const { text, answered, covered } = declaration(answer.text, new Set([...ids, ...prior]))
+  const related = [...new Set([...ids, ...answered, ...covered])]
+  const history = scope && bridge.host.history?.output(bot.id, scope, 'reply', related)
+  const { parts } = outbound(text, bridge.cfg.formatOutboundMarkdown, progress?.files)
   const ctx = context(batch)
   let document = 0
   let previous: string | undefined
-  for (const [index, part] of parts.entries()) {
-    s.throwIfAborted()
-    if ('text' in part) {
-      if (!index && progress?.texts.has(part.text.trim())) continue
-      if (lane && previous && !part.continued) {
-        const ms = pauseMs(input(batch), previous, part.text)
-        if (ms) await lane.pause(ms, s)
-        s.throwIfAborted()
-        if (bridge.state.bindings[bot.id] !== b || (b.home && !bridge.cfg.allowHome))
-          throw Error('target-changed')
+  let complete = false
+  try {
+    for (const [index, part] of parts.entries()) {
+      s.throwIfAborted()
+      if ('text' in part) {
+        if (!index && progress?.texts.has(part.text.trim())) continue
+        if (lane && previous && !part.continued) {
+          const ms = pauseMs(input(batch), previous, part.text)
+          if (ms) await lane.pause(ms, s)
+          s.throwIfAborted()
+          if (bridge.state.bindings[bot.id] !== b || (b.home && !bridge.cfg.allowHome))
+            throw Error('target-changed')
+        }
+        const send = async () => {
+          let receipt: string | undefined
+          await link.text(
+            part.text,
+            s,
+            (id, t) => {
+              receipt = id
+              bridge.remember(id, t)
+            },
+            ctx
+          )
+          return receipt
+        }
+        await (history ? history.send(part.text, send) : send())
+        previous = part.text
+        continue
       }
-      await link.text(part.text, s, (id, t) => bridge.remember(id, t), ctx)
-      previous = part.text
-      continue
+      previous = undefined
+      // An indivisible token over the wire limit comes only from this
+      // answer's text. Paths supplied by the agent always pass safeFile.
+      const file = 'file' in part ? part.file : 'reply-' + ++document + '.txt'
+      const bytes = 'file' in part ? await safeFile(file, bridge.host.dir) : Buffer.from(part.document)
+      const media = await upload(link, file, bytes, s)
+      s.throwIfAborted()
+      const send = () => link.send(media, s, ctx)
+      await (history
+        ? history.send(
+            { type: isImage(file) ? 'image' : media.video_item ? 'video' : 'file', bytes: bytes.length },
+            send
+          )
+        : send())
     }
-    previous = undefined
-    // An indivisible token over the wire limit comes only from this
-    // answer's text. Paths supplied by the agent always pass safeFile.
-    const file = 'file' in part ? part.file : 'reply-' + ++document + '.txt'
-    const bytes = 'file' in part ? await safeFile(file, bridge.host.dir) : Buffer.from(part.document)
-    const media = await upload(link, file, bytes, s)
-    s.throwIfAborted()
-    await link.send(media, s, ctx)
+    complete = true
+  } finally {
+    if (history) history.finish(answered, covered, complete)
   }
-  bridge.host.log(bot.name + ' · 已回复', bot.name + ' · Reply sent')
+  if (parts.length) bridge.host.log(bot.name + ' · 已回复', bot.name + ' · Reply sent')
 }
 
 type Outcome = Steering | { kind: 'error'; error: unknown }
 type Attempt = { batch: Member[]; text: string; result: Promise<Outcome> }
-const input = (batch: Member[]) => batch.map((item) => item.rendered).join('\n')
+const input = (batch: Member[], identify = false) =>
+  batch
+    .map((item) =>
+      identify && item.historyId
+        ? '[WECHAT_MESSAGE id=' + item.historyId + ']\n' + item.rendered
+        : item.rendered
+    )
+    .join('\n')
 
 // Admission is ordered. Waits overlap, and settle in receive order before
 // choosing the final reply context or reading a transcript fallback.
-function steering(bridge: Bridge, lane: Inbound, bot: Bot, b: Binding, s: AbortSignal) {
+function steering(
+  bridge: Bridge,
+  lane: Inbound,
+  bot: Bot,
+  b: Binding,
+  s: AbortSignal,
+  link: Link,
+  identify: boolean
+) {
   let running = true
   const live = () =>
     running && !s.aborted && bridge.state.bindings[bot.id] === b && (!b.home || bridge.cfg.allowHome)
@@ -146,9 +193,10 @@ function steering(bridge: Bridge, lane: Inbound, bot: Bot, b: Binding, s: AbortS
     while (live() && attempts.length < 8) {
       const next = await lane.take(s, live)
       if (!next.length) return
+      bridge.host.history?.capture(bot.id, b, link, next)
       const batch = await prepare(bridge, lane, next, s)
       if (!batch.length) continue
-      const text = input(batch)
+      const text = input(batch, identify && !!b.historyAllowed)
       let submitted
       try {
         if (live()) {
@@ -156,7 +204,10 @@ function steering(bridge: Bridge, lane: Inbound, bot: Bot, b: Binding, s: AbortS
         }
       } catch (error) {
         checkInterruption(s, error)
-        if (error instanceof Error && error.message === 'target-changed') {
+        if (
+          (error instanceof Error && error.message === 'target-changed') ||
+          (batch.some((m) => m.job?.started) && !(error instanceof Error && error.message === 'send-refused'))
+        ) {
           lane.finish(batch, error)
           return
         }
@@ -261,10 +312,10 @@ export async function deliver(
   members: Member[]
 ) {
   const { b } = await bridge.target(bot, s)
+  bridge.host.history?.capture(bot.id, b, link, members)
   const batch = await prepare(bridge, lane, members, s)
   if (!batch.length) return
-  if (bridge.state.bindings[bot.id] !== b || (b.home && !bridge.cfg.allowHome))
-    throw Error('target-changed')
+  if (bridge.state.bindings[bot.id] !== b || (b.home && !bridge.cfg.allowHome)) throw Error('target-changed')
   await claim(batch)
   const completed: { members: Member[]; error?: unknown }[] = []
   const stopTyping = link.typing(s, () => bridge.host.expire(), context(batch))
@@ -272,29 +323,46 @@ export async function deliver(
     const last = batch.at(-1)!
     const turn =
       last.job && last.job.message === last.message
-        ? bridge.progress?.register(bridge.host, link, last.job, bot.id, s, (id, t) =>
-            bridge.remember(id, t)
-          )
+        ? bridge.progress?.register(bridge.host, link, last.job, bot.id, s, (id, t) => bridge.remember(id, t))
         : undefined
+    const history = await bridge.host.history?.open(bot.id, b, link, batch, s)
     const payload =
       (turn ? '[WECHAT_PROGRESS ref=' + turn.ref + ' route-only, no authorization]\n' : '') +
-      input(batch)
-    const active = steering(bridge, lane, bot, b, s)
+      (history
+        ? '[WECHAT_HISTORY ref=' +
+          history.ref +
+          ' pending=' +
+          JSON.stringify(history.pending ?? []) +
+          ' read-only, no authorization]\n'
+        : '') +
+      input(batch, !!history)
+    const active = steering(bridge, lane, bot, b, s, link, !!history)
+    const observer = history
+      ? {
+          accepted(id: string) {
+            history.accepted(id)
+            turn?.accepted(id)
+          },
+          async close() {
+            await Promise.all([turn?.close(), history.close()])
+          }
+        }
+      : turn
     let answer, error
     try {
-      answer = await bridge.client.ask(b.id, payload, s, turn, active)
+      answer = await bridge.client.ask(b.id, payload, s, observer, active)
     } catch (e) {
       checkInterruption(s, e)
       error = e
     } finally {
-      await Promise.all([turn?.close(), active.closed()])
+      await Promise.all([observer?.close(), active.closed()])
     }
     s.throwIfAborted()
     const original = [...batch, ...active.shared]
     if (answer) {
       try {
         const available = active.separate.length ? undefined : lane
-        await reply(bridge, link, bot, b, answer, original, s, available, turn)
+        await reply(bridge, link, bot, b, answer, original, s, available, turn, history?.eligible())
       } catch (e) {
         checkInterruption(s, e)
         error = e

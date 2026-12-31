@@ -641,6 +641,10 @@ if (process.platform !== 'win32') {
           await run(['--progress=' + data.ref, '--event=next', '--text=- ready'], data.sessionId),
           'accepted'
         )
+        assert.equal(
+          await run(['--progress', data.ref, '--event', 'literal', '--text', '--query'], data.sessionId),
+          'accepted'
+        )
         await turn.close()
         assert.equal(await run(args, data.sessionId), 'closed')
       } finally {
@@ -648,7 +652,7 @@ if (process.platform !== 'win32') {
         await close()
       }
       assert.equal(await run(args, data.sessionId), 'closed')
-      assert.deepEqual(sent, ['original-alpha/checking', 'original-alpha/- ready'])
+      assert.deepEqual(sent, ['original-alpha/checking', 'original-alpha/- ready', 'original-alpha/--query'])
     }))
 
   test('wait completion preempts queued updates before transcript read and final delivery waits for the one in flight', () =>

@@ -6,14 +6,16 @@ import { defaultDir, privateDir, readJson, safeFile, outbox } from '../src/bridg
 import { describe, language } from '../src/bridge/config.ts'
 import { postProgress } from '../src/bridge/progress-ipc.ts'
 import { quoteSender } from '../src/bridge/standalone-quotes.ts'
+import { historyClient, historyOptions } from '../src/bridge/history-query.ts'
 
 function report(status) {
   console.log(JSON.stringify({ status }))
   if (status !== 'accepted' && status !== 'duplicate') process.exitCode = 1
 }
-function parse() {
+function parse(argv) {
   try {
     return parseArgs({
+      args: argv,
       tokens: true,
       options: {
         text: { type: 'string' },
@@ -37,7 +39,37 @@ function parse() {
     }
   }
 }
-const args = parse()
+const sendValues = new Set(['--text', '--file', '--progress', '--event', '--state-dir'])
+const isHistoryOption = (arg) =>
+  arg.startsWith('--') && Object.hasOwn(historyOptions, arg.slice(2).split('=', 1)[0])
+const argv = []
+let historyMode = false
+for (let i = 2; i < process.argv.length; i++) {
+  const arg = process.argv[i]
+  if (sendValues.has(arg) && i + 1 < process.argv.length) {
+    const value = process.argv[++i]
+    // Strict parseArgs rejects a separate flag-shaped string. Preserve the
+    // literal text without treating later options as part of its value.
+    if (arg === '--text' && isHistoryOption(value)) argv.push('--text=' + value)
+    else argv.push(arg, value)
+  } else {
+    if (isHistoryOption(arg)) historyMode = true
+    argv.push(arg)
+  }
+}
+if (historyMode) {
+  let result = { status: 'rejected' }
+  try {
+    const { tokens, values } = parseArgs({ tokens: true, options: historyOptions })
+    const keys = tokens.map((t) => t.name)
+    if (new Set(keys).size === keys.length && keys.every(Boolean)) result = await historyClient(values)
+  } catch {
+    // A malformed or inaccessible query must never become a send.
+  }
+  console.log(JSON.stringify(result))
+  if (result.status !== 'ok') process.exitCode = 1
+}
+const args = historyMode ? undefined : parse(argv)
 const values = args?.values
 if (values && (values.progress !== undefined || values.event !== undefined)) {
   // Never read credentials or fall back to standalone delivery in this mode.
@@ -75,6 +107,10 @@ async function standalone(values) {
     console.log(
       'orca-wechat-bridge --progress <ref> --event <key> [--text <short>] [--file <absolute path>] [--state-dir <private directory>]'
     )
+    console.log(
+      'orca-wechat-bridge --history <ref> (--list [--query <keyword>] | --pending) [--limit <count>] [--cursor <cursor>]'
+    )
+    console.log('orca-wechat-bridge --history <ref> --get <id> [--offset <points>] [--length <points>]')
     console.log('Outbox: ' + outbox())
     if (!values.help) process.exitCode = 2
   } else {
@@ -86,7 +122,9 @@ async function standalone(values) {
       if (!state?.credentials?.token || !state.credentials.owner || state.expired)
         throw Error('登录已过期，请重新扫码')
       const link = new Link(state.credentials)
-      const remember = values.text ? await quoteSender(dir, state.credentials).catch(() => undefined) : undefined
+      const remember = values.text
+        ? await quoteSender(dir, state.credentials).catch(() => undefined)
+        : undefined
       const signal = AbortSignal.timeout(180000)
       if (values.text) {
         link.allowEmptyTextReceipt = true

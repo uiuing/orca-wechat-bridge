@@ -907,7 +907,7 @@ for (const verdict of ['shared', 'own', 'refused', 'unproven', 'send-refused'] a
         assert.doesNotMatch(calls[1].text, /WECHAT_PROGRESS/)
         if (verdict === 'shared') assert.match(calls[1].text, /\n> first\nmore$/)
         else assert.equal(calls[1].text, 'amend\nmore')
-        if (verdict === 'refused' || verdict === 'unproven' || verdict === 'send-refused') {
+        if (verdict === 'refused' || verdict === 'send-refused') {
           await until(() => !r.state.pending[1].started)
           await push(message('tail'))
           await delay(540)
@@ -928,6 +928,10 @@ for (const verdict of ['shared', 'own', 'refused', 'unproven', 'send-refused'] a
         } else if (verdict === 'own') {
           assert.deepEqual(sent, ['context first → final', 'context more → second'])
           assert.equal(calls.length, 2)
+        } else if (verdict === 'unproven') {
+          assert.deepEqual(sent, ['context first → final'])
+          assert.equal(calls.length, 2)
+          assert.equal(diagnostics(r, 'reply-unverified'), 1)
         } else {
           assert.deepEqual(sent, ['context first → final', 'context tail → backlog'])
           assert.deepEqual(calls[2], { now: false, text: 'amend\nmore\ntail' })

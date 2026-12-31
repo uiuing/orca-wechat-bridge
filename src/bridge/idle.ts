@@ -1,6 +1,8 @@
 import type { activeContext } from '../orca/turn.ts'
 export const idleDefaults = { enabled: true, minContextTokens: 250000, idleMinutes: 60 }
 export interface Binding {
+  historyId?: string
+  historyAllowed?: boolean
   id: string
   title: string
   home: boolean

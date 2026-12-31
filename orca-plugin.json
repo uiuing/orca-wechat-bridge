@@ -3,8 +3,8 @@
   "id": "wechat-bridge",
   "publisher": "uiuing",
   "name": "Orca 微信桥接",
-  "version": "0.1.1",
-  "description": "通过 iLink 将个人微信直连本机多个 Orca 机器人，无需构建或安装运行时依赖。支持独立绑定对话、运行中插话和收发附件。普通回复默认不拆分，机器人可用 [WECHAT_SPLIT] 自主分条，条间停顿 0–2 秒，可随时打断。",
+  "version": "0.2.0",
+  "description": "通过 iLink 将个人微信直连本机多个 Orca 机器人。支持独立绑定对话、连发合答、运行中插话和收发附件。可选本地消息保留，授权机器人按需检索当前对话。无需构建或安装运行时依赖。",
   "author": { "name": "uiuing", "url": "https://github.com/uiuing" },
   "repository": "https://github.com/uiuing/orca-wechat-bridge",
   "homepage": "https://github.com/uiuing/orca-wechat-bridge",
@@ -17,13 +17,13 @@
   "screenshots": [
     {
       "path": "assets/shot-1-panel-light.png",
-      "alt": "浅色微信面板显示已连接的机器人、绑定对话、当前模型和上下文用量",
-      "caption": "为每个机器人绑定对话，查看当前模型和上下文用量"
+      "alt": "浅色微信面板显示演示机器人的绑定对话和微信桥接 Skill 安装指令",
+      "caption": "为指定机器人复制 Skill 安装指令，基础收发无需安装"
     },
     {
       "path": "assets/shot-2-panel-dark.png",
-      "alt": "深色微信面板展开高级设置，显示闲置时间、上下文阈值和主聊天选项",
-      "caption": "按需调整闲置自动压缩和主聊天绑定"
+      "alt": "深色微信面板显示消息保留时间和当前机器人回看授权",
+      "caption": "自主设置保留期限，单独授权当前机器人回看绑定对话"
     },
     {
       "path": "assets/architecture.png",

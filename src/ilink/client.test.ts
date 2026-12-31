@@ -26,6 +26,23 @@ test('uint64 and quoted escapes survive, decimal values stay numeric', () => {
   assert.equal(o.text, '12345678901234567890')
   assert.equal(o.v, 1.5)
 })
+test('worker accepts successful JSON objects without a message ID and still rejects invalid receipts', async () => {
+  let raw = '{}'
+  const part = { type: 1, text_item: { text: 'example' } }
+  await mock(
+    async () => new Response(raw, { status: 200 }),
+    async () => {
+      for (raw of ['{}', '{"msg":{"message_id":"nested"}}', '{"ret":0}']) {
+        assert.equal(await link.send(part, signal), undefined)
+        await link.text('example', signal, () => assert.fail('no quote ID'))
+      }
+      for (raw of ['', '  ', 'null', 'null\n', 'false', '42', '"ok"', '[]', '{', '{"ret":1}', '{"errcode":-1}']) {
+        await assert.rejects(link.send(part, signal))
+        await assert.rejects(link.text('example', signal))
+      }
+    }
+  )
+})
 test('wire IDs keep adjacent uint64s distinct and leave quoted JSON and ordinary numbers alone', () => {
   const text = '18446744073709551615 and "msg_id":12345678901234567890'
   const wire = parseWire(

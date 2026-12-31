@@ -21,6 +21,39 @@ const labels = {
   绑定所选: 'Bind',
   新建对话: 'New chat',
   解除绑定: 'Unbind',
+  '强烈推荐安装微信桥接 Skill': 'We strongly recommend the WeChat Bridge skill',
+  '让 Bot 合并多条消息一起答，经授权可汇报进度、发文件，按需查找已保留的消息。':
+    'Help your bot answer messages together, share progress and files with permission, and look up retained messages.',
+  复制安装指令: 'Copy instructions',
+  '查看 GitHub 说明': 'View on GitHub',
+  '复制后发给 AI，仅为指定 Bot 安装，不改全局设置。只验证 Bot 能否识别技能，不发测试消息。':
+    'Send the instructions to your AI to install for this bot only. Global settings stay unchanged. Verify recognition without sending test messages.',
+  '复制成功不等于安装成功。未安装也能正常收发。':
+    'Copying does not install the skill. Messaging works without it.',
+  '返回微信桥接 Skill 安装指引': 'Back to skill setup',
+  消息保留时间: 'Message retention',
+  不额外保存正文: 'No extra copies',
+  '3 天': '3 days',
+  '7 天（推荐）': '7 days (recommended)',
+  '14 天': '14 days',
+  '30 天': '30 days',
+  自定义天数: 'Custom duration',
+  '自定义天数…': 'Custom duration…',
+  天: 'days',
+  应用: 'Apply',
+  附件: 'Attachments',
+  '只记脱敏信息，不存内容，不删本地收发原件。':
+    'Only redacted metadata is kept. Retention never copies or deletes original files.',
+  容量: 'Limits',
+  '单条最多 1 MiB，共 64 MiB，满时先清最早的记录。':
+    '1 MiB per message, 64 MiB total. The oldest records are removed first.',
+  '可随时缩短或关闭，不影响待处理消息和登录凭据。':
+    'Shorten or disable anytime without affecting pending messages or credentials.',
+  '引用缓存（128 个 ID）、去重（1,024 条）和最近活动（40 条）独立管理。':
+    'The quote cache (128 IDs), deduplication (1,024 messages) and activity log (40 entries) are separate.',
+  允许回看已保留消息: 'Allow access to retained messages',
+  确认清理: 'Confirm removal',
+  取消: 'Cancel',
   '允许绑定主聊天（Home）': 'Allow binding Home chat',
   模型: 'Model',
   推理强度: 'Effort',
@@ -74,6 +107,7 @@ function translate() {
   $('code').placeholder = t('微信配对码', 'Pairing code')
   for (const [id, zh, en] of [
     ['aliases', '快捷别名', 'Aliases'],
+    ['skillPrompt', '安装指令', 'Installation instructions'],
     ['code', '配对码', 'Pairing code']
   ])
     $(id).setAttribute('aria-label', t(zh, en))
@@ -83,6 +117,245 @@ function notice(message) {
   $('notice').textContent = message
 }
 $('notice').onclick = () => notice('')
+const skillUrl = 'https://github.com/uiuing/orca-wechat-bridge/tree/main/skills/orca-wechat-bridge'
+function drawSkill(id) {
+  const bot = bots.find((b) => b.id === id)
+  const name = bot?.name
+  // Preserve the exact name or ask the user to supply it. Never silently rename the target.
+  const safe =
+    name &&
+    name.trim() === name &&
+    /^[\p{L}\p{M}\p{N} ._·-]{1,64}$/u.test(name) &&
+    bots.filter((b) => b.name.trim().toLowerCase() === name.toLowerCase()).length === 1
+  const target = safe ? name : '请替换为目标 Bot 名称'
+  const prompt = '请给「' + target + '」Bot 安装微信桥接 Skill，装好后帮我确认是否生效。\n' + skillUrl
+  const preview = $('skillPrompt')
+  if (preview.dataset.prompt !== prompt || preview.dataset.locale !== view.locale) {
+    preview.dataset.prompt = prompt
+    const split = skillUrl.indexOf('/tree/') + 1
+    $('skillRequest').textContent = prompt.slice(0, -skillUrl.length)
+    $('skillRepo').textContent = skillUrl.slice(0, split)
+    $('skillPath').textContent = skillUrl.slice(split)
+    preview.dataset.locale = view.locale
+    $('skillFeedback').textContent = ''
+  }
+  $('skillHint').hidden = Boolean(safe)
+  $('skillHint').textContent = bot
+    ? t(
+        '无法安全填入名称，请复制后核对并替换目标 Bot 名称。',
+        'Check the exact bot name and replace the placeholder after copying.'
+      )
+    : t(
+        '请先在上方选择 Bot，或复制后把占位符替换为目标 Bot 名称。',
+        'Choose a bot above or replace the placeholder with its name after copying.'
+      )
+}
+$('copySkill').onclick = async () => {
+  notice('')
+  const preview = $('skillPrompt')
+  const text = preview.dataset.prompt
+  if (!text) return
+  try {
+    await navigator.clipboard.writeText(text)
+    if (preview.dataset.prompt === text)
+      $('skillFeedback').textContent = $('skillHint').hidden
+        ? t('已复制，请发给 AI 安装。', 'Copied. Send to your AI to install.')
+        : t('已复制，请先替换 Bot 名称。', 'Copied. Replace the bot name before sending.')
+  } catch {
+    if (preview.dataset.prompt !== text) return
+    preview.focus()
+    document.getSelection().selectAllChildren(preview)
+    $('skillFeedback').textContent = t(
+      '剪贴板受限，已全选指令。请按 ⌘C 或 Ctrl+C 复制。',
+      'Clipboard unavailable. Instructions selected. Press ⌘C or Ctrl+C to copy.'
+    )
+  }
+}
+$('skillDocs').onclick = async () => {
+  notice('')
+  const feedback = $('skillFeedback')
+  feedback.textContent = ''
+  try {
+    const result = await orca.shell?.openExternal(skillUrl)
+    if (result?.opened || result?.reason === 'cancelled') return
+  } catch {}
+  feedback.textContent = t(
+    '无法直接打开，请复制上方第二行链接。',
+    'Copy the URL on the second line to open it in a browser.'
+  )
+}
+$('backToSkill').onclick = () => {
+  notice('')
+  $('skill').scrollIntoView({ block: 'center' })
+  $('copySkill').focus({ preventScroll: true })
+}
+const presets = [0, 3, 7, 14, 30]
+let savingRetention = false,
+  editingDays = false,
+  daysInvalid = false,
+  confirmation,
+  savingAccess
+function customDuration() {
+  const raw = $('customDays').value
+  return /^[1-9][0-9]{0,2}$/.test(raw) && Number(raw) <= 365 ? Number(raw) : 0
+}
+function drawAccess() {
+  const bot = $('bot').value,
+    binding = view.bindings[bot]
+  const toggle = $('historyAccess')
+  const enabled = view.config.retentionDays > 0
+  const bound = binding?.historyId && binding.id === $('chat').value
+  toggle.disabled =
+    !enabled ||
+    !bound ||
+    !!savingAccess ||
+    savingRetention ||
+    ((view.historySupported === false || view.mode === 'expired') && !binding?.historyAllowed)
+  toggle.checked = Boolean(
+    enabled &&
+    binding &&
+    (savingAccess && savingAccess.binding === binding.historyId
+      ? savingAccess.allowed
+      : binding.historyAllowed)
+  )
+  const name = bots.find((b) => b.id === bot)?.name
+  $('historyHint').textContent =
+    view.historySupported === false
+      ? t('当前系统不支持本地回看通道。', 'This system does not support the local history channel.')
+      : !enabled
+        ? t(
+            '请先开启消息保留。安装 Skill 不会自动授权。',
+            'Enable retention first. Installing the skill grants no access.'
+          )
+        : !bound
+          ? t('请先选择机器人及其已绑定的对话。', 'Select a bot and its bound chat first.')
+          : view.mode === 'expired'
+            ? t('登录已过期，回看已暂停。', 'Access paused. Sign in again.')
+            : t(
+                '仅允许「' + name + '」在当前绑定对话中只读查询。换绑后自动撤销。',
+                'Only ' + name + ' can read this bound chat. Rebinding revokes access.'
+              )
+}
+$('historyAccess').onchange = guard(async () => {
+  const bot = $('bot').value,
+    b = view.bindings[bot]
+  if (!b || $('historyAccess').disabled) return drawAccess()
+  savingAccess = { bot, chat: b.id, binding: b.historyId, allowed: $('historyAccess').checked }
+  drawAccess()
+  try {
+    await render(await api('historyAccess', savingAccess))
+  } finally {
+    savingAccess = undefined
+    drawAccess()
+  }
+})
+function resetDuration() {
+  editingDays = false
+  confirmation = undefined
+  daysInvalid = false
+}
+function drawRetention() {
+  const days = view.config.retentionDays
+  const offline = ['offline', 'expired', 'pairing'].includes(view.mode)
+  if (offline || (confirmation && confirmation.from !== days)) resetDuration()
+  if (!editingDays && !confirmation) {
+    $('retentionDays').value = presets.includes(days) ? String(days) : 'custom'
+    $('customDays').value = days ? String(days) : ''
+  }
+  $('retentionDays').disabled = savingRetention || offline || !!confirmation
+  $('retentionForm').hidden = $('retentionDays').value !== 'custom'
+  $('customDays').disabled = $('applyDays').disabled = savingRetention || !!confirmation
+  $('customDays').setAttribute('aria-invalid', String(daysInvalid))
+  $('daysHelp').className = daysInvalid ? 'danger' : ''
+  $('daysHelp').textContent = daysInvalid
+    ? t(
+        '请输入 1–365 之间的整数。原设置未变。',
+        'Enter a whole number from 1 to 365. The previous setting still applies.'
+      )
+    : t('输入 1–365 的整数，点击「应用」后生效。', 'Enter 1–365 whole days and click Apply to confirm.')
+  $('retentionConfirm').hidden = !confirmation
+  if (confirmation) {
+    const n = confirmation.to
+    $('retentionWarning').textContent = n
+      ? t(
+          '缩短至 ' + n + ' 天后，更早的记录将无法回看并分批清理。此操作不可撤销。',
+          'Keeping ' + n + ' days makes older records unavailable and permanently removes them in batches.'
+        )
+      : t(
+          '关闭后将撤销所有机器人的回看权限，并分批清理全部保留记录。此操作不可撤销。',
+          'Turning retention off revokes access for all bots and permanently removes all retained records in batches.'
+        )
+  }
+  const period = days
+    ? t(
+        '按消息时间保留最近 ' + days + ' 天的收发文字，',
+        'Keep the last ' +
+          days +
+          (days === 1 ? ' day' : ' days') +
+          ' of incoming and outgoing text by message time, '
+      )
+    : t(
+        '开启后按消息时间滚动保留收发文字，',
+        'When enabled, retain incoming and outgoing text by message time, '
+      )
+  $('retentionSummary').textContent =
+    (offline ? t('连接微信后可设置。', 'Connect WeChat to configure. ') : '') +
+    period +
+    t(
+      '以明文存于本机，到期分批清理。授权 Bot 可分页查找、分段回看长文。',
+      'in plain text on this device. Expired records are removed in batches. Authorized bots can browse pages and read long messages in sections.'
+    )
+}
+async function applyDuration(next, confirmDays) {
+  if (savingRetention) return
+  if (next < view.config.retentionDays && confirmDays === undefined) {
+    confirmation = { from: view.config.retentionDays, to: next }
+    drawRetention()
+    $('cancelDays').focus()
+    return
+  }
+  savingRetention = true
+  resetDuration()
+  drawRetention()
+  drawAccess()
+  try {
+    await render(await api('configure', { patch: { retentionDays: next }, confirmDays }))
+  } finally {
+    savingRetention = false
+    drawRetention()
+    drawAccess()
+  }
+}
+$('retentionDays').onchange = guard(async () => {
+  const value = $('retentionDays').value
+  resetDuration()
+  if (value !== 'custom') return applyDuration(Number(value))
+  editingDays = true
+  drawRetention()
+  $('customDays').focus()
+  $('customDays').select()
+})
+$('customDays').oninput = () => {
+  notice('')
+  editingDays = true
+  daysInvalid = !customDuration()
+  drawRetention()
+}
+$('retentionForm').onsubmit = guard(async () => {
+  const next = customDuration()
+  if (next) return applyDuration(next)
+  daysInvalid = true
+  $('customDays').focus()
+  drawRetention()
+})
+$('confirmDays').onclick = guard(() => {
+  if (confirmation) return applyDuration(confirmation.to, confirmation.from)
+})
+$('cancelDays').onclick = () => {
+  resetDuration()
+  drawRetention()
+  $('retentionDays').focus()
+}
 async function api(action, args = {}) {
   const reply = await orca.plugin.request('bridge', { action, ...args }, { timeoutMs: 110000 })
   if (reply?.error) throw Error(reply.error)
@@ -118,7 +391,7 @@ function buttons() {
     view?.bindings[$('bot').value]?.id && view.bindings[$('bot').value].id === $('chat').value
   )
   $('unbind').disabled = !view?.bindings[$('bot').value]
-  $('makeDefault').hidden = view?.config.defaultBot === $('bot').value
+  $('makeDefault').hidden = noBot || view?.config.defaultBot === $('bot').value
 }
 let savingProgress
 function drawProgress() {
@@ -138,7 +411,10 @@ function bindingStamp(id) {
 function drawDetail() {
   const id = $('bot').value,
     b = view.bindings[id]
+  $('botChat').hidden = !id
+  $('botOptions').hidden = !id
   drawProgress()
+  drawSkill(id)
   const main = bots.find((bot) => bot.id === view.config.defaultBot)
   $('defaultHint').textContent = t('默认 · ', 'Default · ') + (main?.name || t('尚未设置', 'None'))
   const options = (detail?.chats ?? []).filter((c) => !c.home || view.config.allowHome)
@@ -178,7 +454,7 @@ function drawDetail() {
       off: t('关闭', 'Off'),
       'n/a': b && detail?.fastMessage ? t(...detail.fastMessage) : t('请先绑定', 'Bind a chat first')
     }
-    const rows = values.includes(current) ? values : [current ?? '…', ...values]
+    const rows = values.includes(current) ? values : [current ?? (id ? '…' : '—'), ...values]
     select(
       field,
       rows.map((x) => [x, Object.hasOwn(dict, x) ? dict[x] : x]),
@@ -187,6 +463,7 @@ function drawDetail() {
     )
   }
   $('fast').title = b && detail?.fastMessage ? t(...detail.fastMessage) : ''
+  drawAccess()
   buttons()
 }
 function render(next, refreshDetail = true) {
@@ -194,6 +471,7 @@ function render(next, refreshDetail = true) {
   const localeChanged = view && view.locale !== next.locale
   view = next
   translate()
+  drawRetention()
   if (localeChanged) drawBots($('bot').value)
   const c = view.config,
     i = c.idleCompaction,
@@ -305,13 +583,17 @@ async function inspect(retries = 2) {
       )
   }
 }
+let noBotChosen = false
 function drawBots(chosen) {
   select(
     'bot',
     bots.length
-      ? bots.map((b) => [b.id, b.name + (b.paused ? t('（暂停）', ' (paused)') : '')])
+      ? [
+          ['', t('选择机器人', 'Choose a bot')],
+          ...bots.map((b) => [b.id, b.name + (b.paused ? t('（暂停）', ' (paused)') : '')])
+        ]
       : [['', t('没有机器人', 'No bots')]],
-    bots.some((b) => b.id === chosen) ? chosen : view.config.defaultBot || bots[0]?.id || '',
+    noBotChosen || bots.some((b) => b.id === chosen) ? chosen : view.config.defaultBot || bots[0]?.id || '',
     !bots.length
   )
 }
@@ -329,10 +611,7 @@ for (const id of ['login', 'start', 'drain', 'stop', 'logout']) {
     if (id === 'logout' && $('logout').dataset.confirm !== 'yes') {
       $('logout').dataset.confirm = 'yes'
       notice(
-        t(
-          '再次点击解绑将清除本地绑定和设置。',
-          'Click Unlink again to clear local pairing and settings.'
-        )
+        t('再次点击解绑将清除本地绑定和设置。', 'Click Unlink again to clear local pairing and settings.')
       )
       setTimeout(() => delete $('logout').dataset.confirm, 5000)
       return
@@ -348,8 +627,14 @@ $('refresh').onclick = guard(async () => {
   await render(await api('view'), false)
   await refresh()
 })
-$('bot').onchange = guard(() => inspect())
-$('chat').onchange = buttons
+$('bot').onchange = guard(() => {
+  noBotChosen = !$('bot').value
+  return inspect()
+})
+$('chat').onchange = () => {
+  buttons()
+  drawAccess()
+}
 for (const id of ['bind', 'create', 'unbind', 'makeDefault']) {
   $(id).onclick = guard(async () => {
     await render(

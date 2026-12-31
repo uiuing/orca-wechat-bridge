@@ -12,6 +12,8 @@ export interface Input {
   rendered?: string
 }
 export type Member = Input & {
+  historyId?: string
+  historyScope?: string
   boundary?: boolean
   bytes: number
   resolve: () => void

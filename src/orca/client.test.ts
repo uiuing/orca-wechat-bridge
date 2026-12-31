@@ -641,8 +641,7 @@ test('steering waits for attributed placement before admitting a later burst', a
     const attempt = await client.steer('chat', 'main', 'follow', s, () => true)
     assert.ok(attempt)
     assert.equal(await attempt.placed, stage === 'turn_running')
-    if (stage === 'turn_running') await assert.rejects(attempt.verdict, /reply-unverified/)
-    else assert.deepEqual(await attempt.verdict, { kind: 'retry' })
+    await assert.rejects(attempt.verdict, /reply-unverified/)
   }
 })
 

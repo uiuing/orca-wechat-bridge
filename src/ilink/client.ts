@@ -27,6 +27,7 @@ export interface Part {
   ref_msg?: { message_item?: Part; svr_id?: string; partial_text?: string; title?: string }
 }
 export interface Incoming {
+  create_time_ms?: number | string
   message_id?: string
   seq?: string
   client_id?: string
@@ -114,6 +115,8 @@ async function request(url: string, signal: AbortSignal, ms: number, init: Reque
   const raw = (await bounded(response, 4 * 1024 * 1024)).toString()
   if (sending && (!raw.trim() || raw.trim() === 'null')) throw new EmptyReceipt()
   const body = parseWire(raw)
+  // A successful send may omit both zero-valued status codes and the quote ID.
+  if (sending && (!body || typeof body !== 'object' || Array.isArray(body))) throw new EmptyReceipt()
   const codes = [Number(body.ret || 0), Number(body.errcode || 0)]
   if (codes.includes(-14) || codes.includes(401)) throw new Expired()
   if (codes.some((c) => c !== 0)) throw Error('iLink 错误 ' + codes.find(Boolean))
@@ -206,7 +209,7 @@ export class Link {
       },
       body: JSON.stringify({
         ...data,
-        base_info: { channel_version: '2.4.10', bot_agent: 'orca-wechat-bridge/0.1.1' }
+        base_info: { channel_version: '2.4.10', bot_agent: 'orca-wechat-bridge/0.2.0' }
       })
     })
   }
